@@ -25,7 +25,10 @@ step() { printf '\n%s▶ %s%s\n' "$c_dim" "$1" "$c_off"; }
 ok()   { printf '%s✓ %s%s\n' "$c_ok" "$1" "$c_off"; }
 warn() { printf '%s! %s%s\n' "$c_warn" "$1" "$c_off"; }
 die()  { printf '%s✗ %s%s\n' "$c_err" "$1" "$c_off" >&2; exit 1; }
-as_root() { if [ -w "$1" ] || { [ ! -e "$1" ] && [ -w "$(dirname "$1")" ]; }; then shift; "$@"; else shift; sudo "$@"; fi; }
+# Run as the user when DIRECTORY $1 is writable, else with sudo (asks once for the password).
+# Always the directory, never the file: replacing or removing an entry needs write access to
+# the folder — a symlink pointing at a file you own says nothing about that.
+as_root() { if [ -w "$1" ]; then shift; "$@"; else shift; sudo "$@"; fi; }
 
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "wpsite runs on macOS with Apple Silicon (M1 or newer) only."
 command -v brew >/dev/null 2>&1 || die "Homebrew fehlt. Bitte zuerst installieren: https://brew.sh — dann diesen Befehl erneut ausführen."
@@ -55,7 +58,7 @@ tar -xzf "$tmp/wpsite.tgz" -C "$tmp" || die "Das Archiv ist beschädigt."
 
 step "Installiere $APP nach $APPS_DIR …"
 pkill -x wpsite 2>/dev/null || true
-as_root "$APPS_DIR/$APP" rm -rf "$APPS_DIR/$APP"
+as_root "$APPS_DIR" rm -rf "$APPS_DIR/$APP"
 as_root "$APPS_DIR" mv "$tmp/$APP" "$APPS_DIR/$APP"
 [ -O "$APPS_DIR/$APP" ] || sudo chown -R "$(id -un)" "$APPS_DIR/$APP"
 xattr -dr com.apple.quarantine "$APPS_DIR/$APP" 2>/dev/null || true
@@ -65,8 +68,8 @@ step "Verknüpfe den Befehl wpsite (evtl. Passwort-Abfrage) …"
 cli="$(find "$APPS_DIR/$APP/Contents/Resources" -type f -name wpsite -path '*/bin/*' | head -1)"
 [ -n "$cli" ] || die "Die wpsite-Kommandozeile fehlt im App-Bundle."
 chmod +x "$cli"
-as_root "$BIN_DIR" mkdir -p "$BIN_DIR"
-as_root "$BIN_DIR/wpsite" ln -sfn "$cli" "$BIN_DIR/wpsite"
+[ -d "$BIN_DIR" ] || sudo mkdir -p "$BIN_DIR"
+as_root "$BIN_DIR" ln -sfn "$cli" "$BIN_DIR/wpsite"
 ok "wpsite → $BIN_DIR/wpsite"
 
 echo
