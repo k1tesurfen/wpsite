@@ -28,7 +28,7 @@ team's clients onto your machine, `mandos client setup-key --all` installs your 
 **From a checkout (development):**
 
 ```bash
-brew install yq imagemagick ffmpeg && brew install --cask docker
+brew install yq imagemagick ffmpeg && brew install --cask docker-desktop
 ./install.sh                      # symlinks bin/wpsite into /usr/local/bin
                                   #   (./install.sh --uninstall to remove)
 wpsite setup                      # base_dir + points mandos at the team file and Drive

@@ -44,7 +44,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # ---------------------------------------------------------------------------
 
 # Install hint for a missing dependency, matched to the host's package manager. Package
-# names genuinely differ between the two (`--cask docker` vs `docker.io`, `gnu-tar` vs
+# names genuinely differ between the two (`--cask docker-desktop` vs `docker.io`, `gnu-tar` vs
 # `tar`), so callers may pass both. Run via $() — set -e safe.
 _pkg_hint() { # brew_pkg [apt_pkg]
   local brewp="$1" aptp="${2:-$1}"

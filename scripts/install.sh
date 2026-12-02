@@ -47,7 +47,7 @@ brew bundle --file=- <<'BREWFILE' || warn "Einige Pakete konnten nicht installie
 brew "yq"
 brew "imagemagick"
 brew "ffmpeg"
-cask "docker"
+cask "docker-desktop"
 BREWFILE
 
 step "Lade die neueste wpsite-Version …"

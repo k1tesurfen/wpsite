@@ -4,4 +4,4 @@
 brew "yq"          # YAML config parsing — hard dependency
 brew "imagemagick" # placeholder image generation — only needed for `backup/clone --light`
 brew "ffmpeg"      # placeholder video generation — only needed for `--light`
-cask "docker"      # Docker Desktop — runs the local replicas
+cask "docker-desktop" # Docker Desktop — runs the local replicas

@@ -86,7 +86,7 @@ brew install yq imagemagick ffmpeg
 wpsite lässt die Website-Kopien in **Docker** laufen. Installiere es:
 
 ```bash
-brew install --cask docker
+brew install --cask docker-desktop
 ```
 
 Dann **Docker einmal öffnen**, damit es die Einrichtung abschließen kann:

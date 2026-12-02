@@ -32,7 +32,7 @@ cmd_doctor() {
     fail=1
   fi
 
-  _check docker "--cask docker" docker-ce "containers"
+  _check docker "--cask docker-desktop" docker-ce "containers"
   _check tar    gnu-tar        tar      "downloading backup artifacts"
   _check ffmpeg ffmpeg         ffmpeg   "video placeholders"
   _check ssh    openssh        openssh-client "remote access"
