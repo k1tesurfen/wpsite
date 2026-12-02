@@ -1,4 +1,6 @@
 use tauri::Emitter;
+use tauri_plugin_updater::{Update, UpdaterExt};
+use std::sync::Mutex;
 use std::process::{Command, Stdio};
 use std::io::{BufRead, BufReader};
 
@@ -157,6 +159,32 @@ fn get_clients() -> Result<Vec<String>, String> {
         }
     }
     Ok(names)
+}
+
+// Local client folders whose client mandos no longer has (`wpsite orphans --porcelain`:
+// "id<TAB>name" per line). Best-effort: any failure = no orphans shown.
+#[derive(serde::Serialize)]
+struct Orphan {
+    id: String,
+    name: String,
+}
+
+#[tauri::command]
+fn get_orphans() -> Vec<Orphan> {
+    Command::new("/usr/local/bin/wpsite")
+        .args(["orphans", "--porcelain"])
+        .env("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(id, name)| Orphan { id: id.to_string(), name: name.to_string() })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -494,17 +522,57 @@ fn prefetch_if_needed(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Self-update (GitHub Releases, latest.json — see scripts/release.sh). The wpsite CLI
+// lives in the app bundle (/usr/local/bin/wpsite links into it), so it updates too.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct UpdateState(Mutex<Option<Update>>);
+
+#[derive(serde::Serialize)]
+struct UpdateInfo {
+    version: String,
+    current: String,
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle, state: tauri::State<'_, UpdateState>) -> Result<Option<UpdateInfo>, String> {
+    if cfg!(debug_assertions) || std::env::var_os("WPSITE_NO_UPDATE").is_some() {
+        return Ok(None);
+    }
+    let found = match app.updater().map_err(|e| e.to_string())?.check().await {
+        Ok(u) => u,
+        Err(_) => return Ok(None),
+    };
+    let info = found.as_ref().map(|u| UpdateInfo { version: u.version.clone(), current: u.current_version.clone() });
+    *state.0.lock().unwrap_or_else(|e| e.into_inner()) = found;
+    Ok(info)
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, state: tauri::State<'_, UpdateState>) -> Result<(), String> {
+    let update = state.0.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("Gerade ist kein Update verfügbar.")?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| format!("Update fehlgeschlagen: {e}"))?;
+    app.restart()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(UpdateState::default())
         .setup(|_app| {
             #[cfg(target_os = "macos")]
             set_dock_icon();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet, get_clients, get_dev_sites, get_backups, get_redirects, get_site_statuses, run_wpsite_command, prefetch_if_needed, get_setup_status, check_prerequisites])
+        .invoke_handler(tauri::generate_handler![greet, get_clients, get_orphans, get_dev_sites, get_backups, get_redirects, get_site_statuses, run_wpsite_command, prefetch_if_needed, get_setup_status, check_prerequisites, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

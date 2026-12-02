@@ -9,32 +9,54 @@ placeholder images/videos.
 
 ## Install
 
-> **New team member / non-technical?** Follow the plain-language, click-by-click guide
-> instead — **[INSTALL.md](INSTALL.md)** (English) / **[INSTALL.de.md](INSTALL.de.md)**
-> (Deutsch). It covers Homebrew, Docker, copying wpsite from the shared Google Drive, and
-> the one-time `mandos` config. The steps below are the short technical version.
+macOS with Apple Silicon (M1 or newer) and [Homebrew](https://brew.sh). In Terminal:
 
 ```bash
-brew install yq imagemagick ffmpeg
-brew install --cask docker        # or Docker Desktop / OrbStack
-
-git clone <this repo> && cd wpsite
-./install.sh                      # symlinks bin/wpsite into /usr/local/bin
-                                  #   (WPSITE_BIN_DIR=~/.local/bin ./install.sh to change;
-                                  #    ./install.sh --uninstall to remove)
-
-# mandos is the keyholder (client access: SSH targets + keys, Drive project folders) — install it too:
-cd ../mandos && make install      # builds & installs /usr/local/bin/mandos
-
-wpsite setup                      # one command: writes base_dir, points mandos at the
-                                  #   shared registry + Drive root (mandos config init),
-                                  #   and installs your SSH key on every client
-wpsite doctor                     # verify everything is ready
+curl -fsSL https://github.com/k1tesurfen/wpsite/releases/latest/download/install.sh | bash
 ```
 
-Client identity/SSH access and the Drive `cloud_base` root now live in **mandos**
-(`~/.config/mandos/mandos.yml`); wpsite's own config holds only `base_dir` + your local
-`dev:` sites. See [Configuration](#configuration).
+That installs **mandos** first if it's missing (wpsite needs it for client access), the
+Homebrew dependencies (yq, imagemagick, ffmpeg, Docker Desktop), **wpsite.app** into
+`/Applications` and the `wpsite` command into `/usr/local/bin`. Then start Docker Desktop
+once, and open wpsite — its first-run screen sets up the machine. Updates come from inside
+the app. ([Latest release](https://github.com/k1tesurfen/wpsite/releases/latest) — the app
+isn't signed by Apple; the one-liner avoids the Gatekeeper prompt a browser download gets.)
+
+Before using wpsite, set up mandos (see its README): `mandos client import` brings the
+team's clients onto your machine, `mandos client setup-key --all` installs your SSH key.
+
+**From a checkout (development):**
+
+```bash
+brew install yq imagemagick ffmpeg && brew install --cask docker
+./install.sh                      # symlinks bin/wpsite into /usr/local/bin
+                                  #   (./install.sh --uninstall to remove)
+wpsite setup                      # base_dir + points mandos at the team file and Drive
+wpsite doctor                     # verify everything is ready
+scripts/release.sh                # build + sign + draft GitHub release (--publish: go live;
+                                  #   needs ~/.tauri/wpsite.key — back it up)
+```
+
+Client access (SSH targets, keys, the Drive `cloud_base`) lives in **mandos**; wpsite's
+own config holds only `base_dir` + your local `dev:` sites. See [Configuration](#configuration).
+
+### Upgrading to wpsite 0.2.0 (mandos 0.4.0 ids)
+
+mandos now gives every client an immutable **id**; wpsite keys its shared registry and
+your local client folders by it, so renaming a client in mandos loses nothing. Once,
+after `mandos client import`:
+
+```bash
+wpsite stop --all                 # running replicas keep their old mounts
+wpsite migrate-ids                # dry run: what gets re-keyed / moved
+wpsite migrate-ids --apply        # registry: name → id (one person, once — idempotent);
+                                  # folders: clients/<name>/ → clients/.ids/<id>/ + link
+```
+
+`~/websites/clients/<name>` stays where you work — it's now a link into `.ids/`.
+`wpsite orphans` (and `wpsite doctor`, and the app's client list) show local folders of
+clients mandos no longer has: keep, archive or delete each. Google Drive is never touched.
+After renaming a client in mandos, rebuild its replica (container names follow the name).
 
 ## Usage
 

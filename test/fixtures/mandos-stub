@@ -4,7 +4,8 @@
 # the suite is self-contained (no real mandos install, no touching the real Drive
 # registry). It serves the registry + cloud_base from a YAML file — MANDOS_STUB_CONFIG,
 # defaulting to WPSITE_CONFIG — using yq, and implements ONLY the subcommands wpsite
-# calls. Keep in sync with the mandos adapters in lib/common.sh.
+# calls. Keep in sync with the mandos adapters in lib/common.sh. Clients may carry an
+# `id:` (mandos ≥ 0.4.0); `client get <n> id` then answers it like real mandos.
 set -u
 cfg="${MANDOS_STUB_CONFIG:-${WPSITE_CONFIG:-}}"
 
@@ -16,7 +17,15 @@ case "$group" in
   client)
     sub="${1:-}"; shift 2>/dev/null || true
     case "$sub" in
-      list)  yq -r '(.clients // {}) | keys | .[]' "$cfg" 2>/dev/null || true ;;
+      list)
+             if [ "${1:-}" = --ids ]; then
+               yq -r '(.clients // {}) | to_entries | .[] | select(.value.id != null) | .value.id + "\t" + .key' "$cfg" 2>/dev/null || true
+             else
+               yq -r '(.clients // {}) | keys | .[]' "$cfg" 2>/dev/null || true
+             fi ;;
+      name)  n="$(I="${1:-}" yq -r '(.clients // {}) | to_entries | .[] | select(.value.id == strenv(I)) | .key' "$cfg" 2>/dev/null)"
+             [ -n "$n" ] && printf '%s\n' "$n" || exit 1 ;;
+      rename) yq -i ".clients.\"${2:-}\" = .clients.\"${1:-}\" | del(.clients.\"${1:-}\")" "$cfg" ;;
       has)   yq -e ".clients.\"${1:-}\"" "$cfg" >/dev/null 2>&1 ;;
       get)   yq -r "(.clients.\"${1:-}\".\"${2:-}\") // \"\"" "$cfg" 2>/dev/null || true ;;
       set)   yq -i ".clients.\"${1:-}\".\"${2:-}\" = \"${3:-}\"" "$cfg" ;;
@@ -29,6 +38,13 @@ case "$group" in
              yq -i "del(.clients.\"${1:-}\")" "$cfg" ;;
       setup-key) printf '%s\n' "${1:-}" >> "${MANDOS_STUB_KEYLOG:-/dev/null}" ;;
       *) echo "stub mandos: unknown client subcommand: $sub" >&2; exit 2 ;;
+    esac
+    ;;
+  team)
+    # team list --ids: ids the TEAM registry has (MANDOS_STUB_TEAM_IDS, one per line).
+    case "${1:-}" in
+      list) for i in ${MANDOS_STUB_TEAM_IDS:-}; do printf '%s\tteam\n' "$i"; done ;;
+      *) echo "stub mandos: unknown team subcommand: ${1:-}" >&2; exit 2 ;;
     esac
     ;;
   cloud)

@@ -1,5 +1,15 @@
 # Installing wpsite — step-by-step (no coding experience needed)
 
+> **Update (wpsite 0.2.0):** installing is now one line in Terminal — it also installs
+> mandos and the Homebrew dependencies, and the apps update themselves afterwards:
+>
+> ```
+> curl -fsSL https://github.com/k1tesurfen/wpsite/releases/latest/download/install.sh | bash
+> ```
+>
+> Then: start Docker Desktop once, set up mandos (Konfiguration → *Vom Team importieren*
+> → *Schlüssel überall installieren*), open wpsite. The steps below are the old manual way.
+
 > 🇩🇪 Deutsche Version: [INSTALL.de.md](INSTALL.de.md)
 
 This guide gets **wpsite** working on your Mac. It takes about **20–30 minutes**, and

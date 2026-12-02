@@ -171,6 +171,7 @@ config_require() {
 config_require_registry() {
   config_require
   wteam_require
+  _orphan_notice
 }
 
 # Expand a leading ~/ to $HOME (avoids eval on config values).
@@ -243,6 +244,7 @@ require_access() { # client
   have "$MANDOS_BIN" || die "mandos is not installed — production access needs it (see: wpsite doctor)."
   access_has "$c" || die "No production access for '$c' in mandos (add it with: mandos client add $c)."
   is_wordpress_client "$c" || die "'$c' is not a WordPress client (no wp_root in mandos) — wpsite doesn't manage it. (Set one with: mandos client edit $c)"
+  client_link "$c"
   _ssh_use_client "$c"
 }
 
@@ -312,32 +314,80 @@ _wq_write() { # expr
   yq -i "$1" "$f"
 }
 
-wclient_list() { _wq '(.clients // {}) | keys | .[]'; }
+# --- client ids (mandos ≥ 0.4.0) ----------------------------------------------------
+# mandos gives every client an immutable id (UUID); names are each colleague's own and
+# renamable. wpsite keys its SHARED registry by that id, so hold lists etc. survive a
+# rename and match across colleagues. Every function below still takes the NAME the user
+# typed. Without mandos (dev box) or for a client mandos doesn't know, the name stands in.
+_is_id() { [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; }
+
+# The mandos id of a client name ("" when mandos doesn't know it / isn't installed).
+client_id() { # name
+  local id; id="$(client_get "$1" id)"
+  _is_id "$id" && printf '%s' "$id"
+  return 0
+}
+
+# The registry key for a client name: its id — unless the registry still has a legacy
+# entry under the NAME and none under the id (not migrated yet: wpsite migrate-ids).
+_wkey() { # name
+  local id f; id="$(client_id "$1")"
+  if [ -z "$id" ]; then printf '%s' "$1"; return 0; fi
+  f="$(wpsite_team_file)"
+  if [ -n "$f" ] && [ -r "$f" ] \
+     && ! C="$id" yq -e '.clients | has(strenv(C))' "$f" >/dev/null 2>&1 \
+     && C="$1" yq -e '.clients | has(strenv(C))' "$f" >/dev/null 2>&1; then
+    printf '%s' "$1"
+  else
+    printf '%s' "$id"
+  fi
+}
+
+# Registered clients by LOCAL name: id keys are translated through mandos (ids this
+# machine's mandos doesn't know are left out — no name to show), legacy name keys as is.
+wclient_list() {
+  local k n map; map="$(_mandos client list --ids 2>/dev/null || true)"
+  while IFS= read -r k; do
+    [ -n "$k" ] || continue
+    if _is_id "$k"; then
+      n="$(printf '%s\n' "$map" | awk -F'\t' -v id="$k" '$1 == id { print $2; exit }')"
+      [ -n "$n" ] && printf '%s\n' "$n"
+    else
+      printf '%s\n' "$k"
+    fi
+  done < <(_wq '(.clients // {}) | keys | .[]')
+}
 wclient_has()  { # client
   local f; f="$(wpsite_team_file)"
   [ -n "$f" ] && [ -r "$f" ] || return 1
-  C="$1" yq -e '.clients | has(strenv(C))' "$f" >/dev/null 2>&1
+  C="$(_wkey "$1")" yq -e '.clients | has(strenv(C))' "$f" >/dev/null 2>&1
 }
 # A scalar, or a list printed one item per line. Empty when unset.
 wclient_get() { # client key
-  C="$1" K="$2" _wq '.clients[strenv(C)][strenv(K)] | select(. != null) | ((select(tag == "!!seq") | .[]), select(tag != "!!seq"))'
+  C="$(_wkey "$1")" K="$2" _wq '.clients[strenv(C)][strenv(K)] | select(. != null) | ((select(tag == "!!seq") | .[]), select(tag != "!!seq"))'
 }
-wclient_set()   { C="$1" K="$2" V="$3" _wq_write '.clients[strenv(C)][strenv(K)] = strenv(V)'; }
-wclient_unset() { C="$1" K="$2" _wq_write 'del(.clients[strenv(C)][strenv(K)])'; }
+# Writes keep a name_hint (the writer's name for the client) next to id keys, so the
+# shared file stays readable by hand.
+_whint() { # key name → yq suffix setting name_hint when the key is an id
+  if _is_id "$1"; then printf ' | .clients[strenv(C)].name_hint = strenv(N)'; fi
+}
+wclient_set()   { local k; k="$(_wkey "$1")"; C="$k" N="$1" K="$2" V="$3" _wq_write ".clients[strenv(C)][strenv(K)] = strenv(V)$(_whint "$k" "$1")"; }
+wclient_unset() { C="$(_wkey "$1")" K="$2" _wq_write 'del(.clients[strenv(C)][strenv(K)])'; }
 wclient_register() { # client
-  C="$1" D="$(date +%Y-%m-%d)" _wq_write '.clients[strenv(C)].registered = (.clients[strenv(C)].registered // strenv(D))'
+  local k; k="$(_wkey "$1")"
+  C="$k" N="$1" D="$(date +%Y-%m-%d)" _wq_write ".clients[strenv(C)].registered = (.clients[strenv(C)].registered // strenv(D))$(_whint "$k" "$1")"
 }
-wclient_forget() { C="$1" _wq_write 'del(.clients[strenv(C)])'; }
+wclient_forget() { C="$(_wkey "$1")" _wq_write 'del(.clients[strenv(C)])'; }
 
 # Maps under a client (hold_plugins / manual_updates): name → reason.
-wclient_map_keys() { C="$1" M="$2" _wq '(.clients[strenv(C)][strenv(M)] // {}) | keys | .[]'; }
-wclient_map_get()  { C="$1" M="$2" K="$3" _wq '.clients[strenv(C)][strenv(M)][strenv(K)] // ""'; }
+wclient_map_keys() { C="$(_wkey "$1")" M="$2" _wq '(.clients[strenv(C)][strenv(M)] // {}) | keys | .[]'; }
+wclient_map_get()  { C="$(_wkey "$1")" M="$2" K="$3" _wq '.clients[strenv(C)][strenv(M)][strenv(K)] // ""'; }
 wclient_map_has()  { # client map key
   local f; f="$(wpsite_team_file)"; [ -n "$f" ] && [ -r "$f" ] || return 1
-  C="$1" M="$2" K="$3" yq -e '(.clients[strenv(C)][strenv(M)] // {}) | has(strenv(K))' "$f" >/dev/null 2>&1
+  C="$(_wkey "$1")" M="$2" K="$3" yq -e '(.clients[strenv(C)][strenv(M)] // {}) | has(strenv(K))' "$f" >/dev/null 2>&1
 }
-wclient_map_set()  { C="$1" M="$2" K="$3" V="$4" _wq_write '.clients[strenv(C)][strenv(M)][strenv(K)] = strenv(V)'; }
-wclient_map_del()  { C="$1" M="$2" K="$3" _wq_write 'del(.clients[strenv(C)][strenv(M)][strenv(K)])'; }
+wclient_map_set()  { local k; k="$(_wkey "$1")"; C="$k" N="$1" M="$2" K="$3" V="$4" _wq_write ".clients[strenv(C)][strenv(M)][strenv(K)] = strenv(V)$(_whint "$k" "$1")"; }
+wclient_map_del()  { C="$(_wkey "$1")" M="$2" K="$3" _wq_write 'del(.clients[strenv(C)][strenv(M)][strenv(K)])'; }
 
 # Global settings (settings.<key>), e.g. test_mail_to.
 wsetting_get() { K="$1" _wq '.settings[strenv(K)] // ""'; }
@@ -351,7 +401,7 @@ config_has_client() { wclient_has "$1"; }
 require_client() { # client_name
   local c="$1"
   [ -n "$c" ] || die "No client specified."
-  wclient_has "$c" && return 0
+  if wclient_has "$c"; then client_link "$c"; return 0; fi
   if access_has "$c"; then
     die "'$c' is not in wpsite yet — register it with: wpsite test $c   (or its first backup)"
   fi
@@ -413,8 +463,66 @@ _valid_site_name() { # name
   [[ "$n" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]
 }
 
-# Per-client derived paths (SSH-backed clients live under base_dir/clients/).
+# Per-client derived paths (SSH-backed clients live under base_dir/clients/). The path
+# printed is always the readable clients/<name>; for a client mandos knows by id that
+# is a SYMLINK to clients/.ids/<id>/, where the data really lives — so a rename in
+# mandos only re-points the link (client_link) and never moves data. Folders from
+# before ids stay real folders until `wpsite migrate-ids` moves them.
 client_base()       { printf '%s/clients/%s' "$(config_base_dir)" "$1"; }
+
+# Keep clients/<name> → .ids/<id> right for one client: creates the link (and the id
+# folder) for a new client, re-points it after a rename, drops the old name's link.
+# Never moves data: a legacy REAL folder clients/<name> is left as it is.
+client_link() { # name
+  local n="$1" id root real link l
+  id="$(client_id "$n")"; [ -n "$id" ] || return 0
+  root="$(config_base_dir)/clients"; real="$root/.ids/$id"; link="$root/$n"
+  if [ -d "$link" ] && [ ! -L "$link" ]; then return 0; fi   # legacy folder: migrate-ids moves it
+  mkdir -p "$real" || return 0
+  for l in "$root"/*; do                                    # old names of this client (renamed)
+    [ -L "$l" ] && [ "$l" != "$link" ] && [ "$(readlink "$l")" = ".ids/$id" ] && rm -f "$l"
+  done
+  if [ -L "$link" ]; then
+    [ "$(readlink "$link")" = ".ids/$id" ] && return 0
+    rm -f "$link"                                           # the name now belongs to another client
+  fi
+  ln -s ".ids/$id" "$link"
+}
+
+# The real folder behind clients/<name> (resolves the symlink) — for anything that
+# deletes or measures the whole client folder.
+client_real_base() { # name
+  local b; b="$(client_base "$1")"
+  if [ -L "$b" ]; then (cd "$b" 2>/dev/null && pwd -P) || printf '%s' "$b"; else printf '%s' "$b"; fi
+}
+
+# Local client folders whose id this machine's mandos no longer has: "id<TAB>label"
+# per line (label: a name still linking to it, else the registry's name_hint, else the
+# id). Silent when mandos is missing or knows no clients at all (not imported yet) —
+# never call everything an orphan.
+client_orphans() {
+  local root ids d id label l
+  root="$(config_base_dir 2>/dev/null)/clients"
+  [ -d "$root/.ids" ] && have "$MANDOS_BIN" || return 0
+  ids="$(_mandos client list --ids 2>/dev/null)" || return 0
+  [ -n "$ids" ] || return 0
+  for d in "$root/.ids"/*/; do
+    [ -d "$d" ] || continue
+    id="$(basename "$d")"
+    printf '%s\n' "$ids" | cut -f1 | grep -qx "$id" && continue
+    label=""
+    for l in "$root"/*; do [ -L "$l" ] && [ "$(readlink "$l")" = ".ids/$id" ] && label="$(basename "$l")"; done
+    [ -n "$label" ] || label="$(I="$id" _wq '.clients[strenv(I)].name_hint // ""')"
+    printf '%s\t%s\n' "$id" "${label:-$id}"
+  done
+}
+
+# One stderr line when orphans exist (never blocks; `wpsite orphans` handles them).
+_orphan_notice() {
+  local n; n="$(client_orphans 2>/dev/null | grep -c . || true)"
+  [ "${n:-0}" -gt 0 ] && log_warn "$n local client folder(s) belong to clients mandos no longer has — see: wpsite orphans"
+  return 0
+}
 client_backup_dir() { printf '%s/backups' "$(client_base "$1")"; }
 client_docker_dir() { printf '%s/docker' "$(client_base "$1")"; }
 

@@ -1121,3 +1121,11 @@ body {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Orphaned client folders (mandos no longer has the client) */
+.orphan-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 10px; font-size: 12px; color: var(--text-on-dark-muted, #9a9a9f); }
+.orphan-actions { display: flex; gap: 6px; }
+.orphan-actions button { font-size: 11px; padding: 2px 8px; border-radius: 6px; border: 1px solid currentColor; background: none; color: inherit; cursor: pointer; }
+.orphan-actions button:disabled { opacity: 0.5; cursor: default; }
+.update-banner { display: flex; align-items: center; gap: 12px; margin-left: auto; margin-right: 16px; font-size: 13px; }
+.update-banner .btn-primary { padding: 6px 14px; }

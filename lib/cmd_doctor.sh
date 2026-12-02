@@ -99,6 +99,15 @@ cmd_doctor() {
       local n na; n="$(config_clients 2>/dev/null | grep -c . || true)"
       na="$(access_clients 2>/dev/null | grep -c . || true)"
       log_info "  $n client(s) in wpsite, $na with access in mandos"
+      # mandos ≥ 0.4.0 ids: entries still keyed by name, folders not yet moved, orphans.
+      local legacy orphans k
+      legacy="$(_wq '(.clients // {}) | keys | .[]' 2>/dev/null | while IFS= read -r k; do _is_id "$k" || [ -z "$(client_id "$k")" ] || echo "$k"; done | grep -c . || true)"
+      [ "${legacy:-0}" -gt 0 ] && log_warn "  $legacy registry entr(y/ies) still keyed by name — run: wpsite migrate-ids"
+      orphans="$(client_orphans 2>/dev/null || true)"
+      if [ -n "$orphans" ]; then
+        log_warn "  local folders of clients mandos no longer has (keep / archive / delete: wpsite orphans):"
+        printf '%s\n' "$orphans" | while IFS=$'\t' read -r k n; do log_warn "    $n ($k)"; done
+      fi
     fi
     local d; d="$(config_dev_sites 2>/dev/null | grep -c . || true)"
     log_info "  $d dev site(s) configured"

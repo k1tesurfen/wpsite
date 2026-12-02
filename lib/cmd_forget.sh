@@ -26,7 +26,7 @@ cmd_forget() {
   local docker_dir project base
   docker_dir="$(client_docker_dir "$name")"
   project="wpsite_${name}"
-  base="$(client_base "$name")"
+  base="$(client_real_base "$name")"
 
   log_warn "About to forget client '$name' in wpsite:"
   log_warn "  • its entry in $(wpsite_team_file) (hold list, settings, …)"
@@ -38,6 +38,13 @@ cmd_forget() {
     log_warn "  • local backups under $base are KEPT (add --purge to delete them too)"
   fi
   log_warn "  NOT touched: production access in mandos, and cloud backups."
+  # The registry entry is SHARED: if the team still has this client, colleagues lose its
+  # hold list / settings too.
+  local id; id="$(client_id "$name")"
+  if [ -n "$id" ] && _mandos team list --ids 2>/dev/null | cut -f1 | grep -qx "$id"; then
+    log_warn "  ⚠ '$name' is still in the TEAM registry — its wpsite settings (hold list, …) are"
+    log_warn "    shared: forgetting removes them for every colleague, not just for you."
+  fi
 
   if [ "$yes" != 1 ]; then
     local ans=""
@@ -67,6 +74,8 @@ cmd_forget() {
 
   if [ "$purge" = 1 ]; then
     rm -rf "$base"
+    local link; link="$(client_base "$name")"
+    [ -L "$link" ] && rm -f "$link"
     log_ok "Purged local data under $base."
   elif [ -d "$base" ]; then
     log_info "Kept local data at $base (delete it by hand if you don't need the backups)."

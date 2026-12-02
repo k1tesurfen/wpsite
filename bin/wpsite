@@ -28,7 +28,7 @@ for _f in "$WPSITE_ROOT"/lib/cmd_*.sh; do
 done
 unset _f
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 
 usage() {
   cat >&2 <<EOF
@@ -60,6 +60,10 @@ Commands:
                       its local backups. mandos access and cloud backups are untouched.
   migrate-registry    One-off: move WordPress settings out of mandos into wpsite's own
           --apply         registry (dry run without --apply)
+  migrate-ids         One-off (mandos 0.4.0): key the shared registry and the local
+          --apply         client folders by mandos client id (dry run without --apply)
+  orphans             Local client folders of clients mandos no longer has: keep,
+                      archive or delete each (Google Drive is never touched)
   new     [name]      Create a fresh blank dev site (no name → wizard)
           --wp <ver> --php <X.Y> --host <h>   …pin versions / host (default latest/8.4);
                           always pulls the newest patch of the PHP series
@@ -150,7 +154,7 @@ main() {
   # command on the wrong machine at 11pm — NOT a security control: the real boundary is
   # that a dev box holds no production credential at all. See DEVBOX-PLAN.md §5.10.
   case "$cmd" in
-    apply|redirect|backup|push|test|prune|forget|hold|manual|migrate-registry|maintenance)
+    apply|redirect|backup|push|test|prune|forget|hold|manual|migrate-registry|migrate-ids|maintenance)
       if [ "$(config_role 2>/dev/null || true)" = "dev" ]; then
         die "'$cmd' is a gateway command, and this machine is configured as role=dev.
   Run it on the gateway — the machine holding the production SSH keys and Drive.
@@ -167,6 +171,8 @@ main() {
     show)    cmd_show "$@" ;;
     forget)  cmd_forget "$@" ;;
     migrate-registry) cmd_migrate_registry "$@" ;;
+    migrate-ids) cmd_migrate_ids "$@" ;;
+    orphans) cmd_orphans "$@" ;;
     new)     cmd_new "$@" ;;
     clone)   cmd_clone "$@" ;;
     push)    cmd_push "$@" ;;

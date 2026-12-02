@@ -73,9 +73,9 @@ cmd_setup() {
   # (3) Both registries reachable?
   local team_resolved wfile; team_resolved="$(_team_config_path)"
   if [ -n "$team_resolved" ] && [ -f "$team_resolved" ]; then
-    log_ok "mandos access registry: $team_resolved"
+    log_ok "mandos team file:       $team_resolved (import source)"
   else
-    log_warn "mandos access registry not reachable${team_resolved:+: $team_resolved} (is Google Drive mounted?)"
+    log_warn "mandos team file not reachable${team_resolved:+: $team_resolved} (is Google Drive mounted?)"
   fi
   wfile="$(wpsite_team_file)"
   if wteam_readable; then
@@ -86,7 +86,7 @@ cmd_setup() {
   else
     log_warn "wpsite registry not reachable${wfile:+: $wfile} (is Google Drive mounted?)"
   fi
-  log_info "SSH access is managed by mandos: mandos client setup-key <client>"
+  log_info "Your client connections are mandos's: mandos client import && mandos client setup-key --all"
   log_ok "Setup complete."
   return 0
 }

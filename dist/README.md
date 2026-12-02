@@ -1,5 +1,10 @@
 # Distributing the wpsite suite
 
+> **Superseded (wpsite 0.2.0):** colleagues install with the one-liner in the main README
+> (`scripts/install.sh`, a release asset) and update from inside the app;
+> `scripts/release.sh` builds and uploads releases. mandos ships separately from its own
+> repo. `install.command` below remains only as an offline fallback.
+
 This folder holds the installer that colleagues run to get everything: the runtime
 dependencies (via their existing Homebrew), the app(s) in `/Applications`, and the CLIs
 on their `PATH`. Homebrew is assumed already installed on every machine.

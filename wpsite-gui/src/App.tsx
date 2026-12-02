@@ -44,6 +44,9 @@ const SITE_NAME_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
 function App() {
   const [clients, setClients] = useState<string[]>([]);
   const [devSites, setDevSites] = useState<string[]>([]);
+  // Local folders of clients mandos no longer has; "Behalten" hides one for this session.
+  const [orphans, setOrphans] = useState<{ id: string; name: string }[]>([]);
+  const [keptOrphans, setKeptOrphans] = useState<string[]>([]);
   const [siteStatuses, setSiteStatuses] = useState<SiteStatus[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("client");
@@ -174,6 +177,11 @@ function App() {
     } catch (err: any) {
       setError(err.toString());
     }
+    try {
+      setOrphans(await invoke<{ id: string; name: string }[]>("get_orphans"));
+    } catch {
+      setOrphans([]);
+    }
     // Which sites are running (green dot). Best-effort + independent of the lists:
     // a docker hiccup should only drop the dots, never break the sidebar.
     try {
@@ -266,6 +274,22 @@ function App() {
       // If we can't even ask, show setup — it surfaces the missing prerequisites.
       setNeedsSetup(true);
       return false;
+    }
+  };
+
+  // Self-update (GitHub Releases): checked once at start; installing restarts the app.
+  const [update, setUpdate] = useState<{ version: string; current: string } | null>(null);
+  const [updating, setUpdating] = useState(false);
+  useEffect(() => {
+    invoke<{ version: string; current: string } | null>("check_update").then(setUpdate).catch(() => {});
+  }, []);
+  const installUpdate = async () => {
+    setUpdating(true);
+    try {
+      await invoke("install_update"); // restarts the app on success
+    } catch (err: any) {
+      setLogs((p) => p + `\n[Update] ${err}\n`);
+      setUpdating(false);
     }
   };
 
@@ -545,6 +569,23 @@ function App() {
               {clients.length === 0 && !error && (
                 <li className="empty-state">Keine Kunden gefunden – ist Google Drive verbunden?</li>
               )}
+              {orphans.filter((o) => !keptOrphans.includes(o.id)).map((o) => (
+                <li key={o.id} className="orphan-item" title={`Lokale Daten von „${o.name}“ – mandos kennt diesen Kunden nicht mehr. Google Drive bleibt unberührt.`}>
+                  <span className="orphan-name">⚠ {o.name}: Kunde nicht mehr in mandos</span>
+                  <span className="orphan-actions">
+                    <button onClick={() => setKeptOrphans([...keptOrphans, o.id])} disabled={isRunning}>Behalten</button>
+                    <button onClick={() => runCommand("orphans", null, ["--archive", o.id])} disabled={isRunning}>Archivieren</button>
+                    <button
+                      onClick={() => {
+                        if (window.prompt(`Lokale Daten (inkl. Backups) von „${o.name}“ endgültig löschen? Google Drive bleibt unberührt.\nZum Bestätigen den Namen eingeben:`) === o.name) {
+                          runCommand("orphans", null, ["--delete", o.id, "--yes"]);
+                        }
+                      }}
+                      disabled={isRunning}
+                    >Löschen</button>
+                  </span>
+                </li>
+              ))}
               {error && (
                 <li className="error-state" title={error}>Konfiguration konnte nicht geladen werden</li>
               )}
@@ -613,6 +654,14 @@ function App() {
             <h2 className="current-title">{headerTitle}</h2>
             <p className="current-subtitle">{headerSubtitle}</p>
           </div>
+          {update && (
+            <div className="update-banner">
+              <span>Update {update.version} verfügbar (du hast {update.current})</span>
+              <button className="btn-primary" onClick={installUpdate} disabled={updating || isRunning}>
+                {updating ? "Wird installiert …" : "Update installieren"}
+              </button>
+            </div>
+          )}
           <div className="status-indicator">
             {isRunning ? (
               <div className="status-badge running">
