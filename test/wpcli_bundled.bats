@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # Bundled wp-cli fallback: when the host's `wp` cannot boot the site from our SSH login,
-# wpsite uploads its own wp-cli.phar to the remote $HOME and runs `php <phar>` instead.
+# wpsite uploads its own wp-cli.phar to a writable remote folder and runs `php <phar>` instead.
 # Seen on gerfin (checkdomain/Plesk): /usr/local/bin/wp is WP-Toolkit's wrapper and
 # fatals inside the chrooted SSH shell. All SSH is stubbed; a local file stands in for
 # the remote phar. HOST_WP_OK / PHAR_OK drive whether each wp-cli boots.
@@ -20,6 +20,7 @@ setup() {
   wpsite_ssh() {
     shift; printf '%s\n' "$*" >> "$CALLS"
     case "$*" in
+      *WPSITE_PHAR_DIR*)           [ "${NO_DIR:-0}" = 1 ] && return 1; echo "WPSITE_DIR /home/u/.wpsite" ;;
       cksum*)                      if [ -f "$REMOTE" ]; then cksum < "$REMOTE"; fi ;;
       *"cat >"*)                   cat > "$REMOTE" ;;
       *"wp-cli.phar\" core version"*) [ "$PHAR_OK" = 1 ] ;;
@@ -107,6 +108,7 @@ setup() {
     client_get() { case "$2" in ssh) echo u@h ;; wp_root) echo /r ;; esac; }
     _wp_cli_cache() { printf "%s" "$CACHE"; }; _wp_cli_cache_warm() { [ -s "$CACHE" ]; }
     wpsite_ssh() { shift; case "$*" in
+      *WPSITE_PHAR_DIR*) echo "WPSITE_DIR /home/u/.wpsite" ;;
       cksum*) return 1 ;; *"cat >"*) cat > "$REMOTE" ;;
       *"wp-cli.phar\" core version"*) return 0 ;;
       *"wp-cli.phar\" eval --skip-wordpress"*) echo "WPSITE ARGS OK" ;; *) return 255 ;; esac; }
@@ -116,10 +118,47 @@ setup() {
 }
 
 @test "_prod_wp: bundled runs php + the phar, host wp otherwise" {
-  _WPSITE_WP_BUNDLED=1
+  _WPSITE_WP_BUNDLED=1; _WPSITE_REMOTE_PHAR=/home/u/.wpsite/wp-cli.phar
   _prod_wp u@h /var/www/x option get home >/dev/null
-  grep -q "cd '/var/www/x' && php .*\"\$HOME/.wpsite/wp-cli.phar\" option get home  *--allow-root" "$CALLS"
+  grep -q "cd '/var/www/x' && php .*\"/home/u/.wpsite/wp-cli.phar\" option get home  *--allow-root" "$CALLS"
   : > "$CALLS"; _WPSITE_WP_BUNDLED=0
   _prod_wp u@h /var/www/x option get home >/dev/null
   ! grep -q 'wp-cli.phar' "$CALLS"
+}
+
+@test "prepare: uploads to the folder the server offers (Mittwald: \$HOME not writable) and runs it from there" {
+  HOST_ARGS_OK=0
+  wpsite_ssh_orig="$(declare -f wpsite_ssh)"
+  eval "${wpsite_ssh_orig/WPSITE_DIR \/home\/u\/.wpsite/WPSITE_DIR /tmp/wpsite-1000}"
+  _remote_wp_prepare acme 2>/dev/null
+  [ "$_WPSITE_WP_BUNDLED" = 1 ]
+  [ "$_WPSITE_REMOTE_PHAR" = /tmp/wpsite-1000/wp-cli.phar ]
+  grep -q "cat > '/tmp/wpsite-1000/wp-cli.phar.tmp'" "$CALLS"
+  [[ "$(_remote_wp_cmd)" == *'"/tmp/wpsite-1000/wp-cli.phar"' ]]
+}
+
+@test "prepare: no writable folder anywhere -> stays on host wp, says how to fix it" {
+  HOST_ARGS_OK=0; NO_DIR=1
+  run _remote_wp_prepare acme
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no writable folder"* ]]
+  [[ "$output" == *"remote_tmp"* ]]
+  ! grep -q 'cat >' "$CALLS"
+  _WPSITE_WP_PREPARED=""; _remote_wp_prepare acme 2>/dev/null
+  [ "$_WPSITE_WP_BUNDLED" = 0 ]
+}
+
+@test "_remote_phar_dir: the remote script picks \$HOME, else remote_tmp, else a private /tmp dir" {
+  T="$BATS_TEST_TMPDIR/tmp"; mkdir -p "$T" "$BATS_TEST_TMPDIR/st"
+  H="$BATS_TEST_TMPDIR/home"; mkdir -p "$H"
+  wpsite_ssh() { shift; HOME="$H" TMPDIR="$T" bash -c "$*"; }
+  wclient_get() { echo ""; }
+  [ "$(_remote_phar_dir u@h acme)" = "$H/.wpsite" ]
+  H="$BATS_TEST_TMPDIR/ro-home"; mkdir -p "$H"; chmod 500 "$H"   # Mittwald: home not writable
+  wclient_get() { echo "$BATS_TEST_TMPDIR/st"; }
+  [ "$(_remote_phar_dir u@h acme)" = "$BATS_TEST_TMPDIR/st/.wpsite" ]
+  wclient_get() { echo "~/stage"; }                              # can't be created either
+  out="$(_remote_phar_dir u@h acme)"; chmod 700 "$H"
+  [ "$out" = "$T/wpsite-$(id -u)" ]
+  [ "$(stat -c %a "$out" 2>/dev/null || stat -f %Lp "$out")" = 700 ]
 }

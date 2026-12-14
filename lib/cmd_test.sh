@@ -84,7 +84,7 @@ cmd_test() {
   _remote_wp_prepare "$client"
   local wp_cmd; wp_cmd="$(_remote_wp_cmd)"
   if [ "$_WPSITE_WP_BUNDLED" = 1 ]; then
-    log_info "  Remote WP-CLI: wpsite's bundled phar ~/$WPSITE_REMOTE_PHAR (host wp unusable)"
+    log_info "  Remote WP-CLI: wpsite's bundled phar $_WPSITE_REMOTE_PHAR (host wp unusable)"
   else
     local wp_bin; wp_bin="$(wpsite_ssh "$ssh_target" "which wp 2>/dev/null || echo wp" || true)"
     log_info "  Remote WP-CLI path: $wp_bin"

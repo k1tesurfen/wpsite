@@ -912,7 +912,7 @@ ssh_close_mux() {
 # require_once's a file under /usr/local/psa that the chrooted shell cannot see — every
 # call fatals. `php` itself works there. So when the host's wp can't boot the site,
 # wpsite uploads its OWN wp-cli.phar (the host cache <base_dir>/.cache/wp-cli.phar, same
-# one builds use) into the remote $HOME and runs `php <phar>` instead. Detected, not
+# one builds use) to the server (see _remote_phar_dir) and runs `php <phar>` instead. Detected, not
 # configured: no registry key. The host's wp stays the first choice because managed hosts'
 # wrappers (Mittwald) pick the site's PHP version, which a bare `php` might not.
 #
@@ -924,15 +924,50 @@ ssh_close_mux() {
 # "Too many positional arguments". apply then reported "WP-CLI can't boot WordPress" on a
 # perfectly healthy site while `wpsite test` said READY. _remote_wp_args_ok probes this
 # (without booting WordPress), and a splitting wrapper counts as unusable.
-WPSITE_REMOTE_PHAR=".wpsite/wp-cli.phar"   # relative to the REMOTE $HOME
+#
+# WHERE the phar goes is probed too (_remote_phar_dir): the remote $HOME first, then the
+# client's remote_tmp, then a private /tmp/wpsite-<uid>. Mittwald's chrooted SSH login
+# (maute-areal) has $HOME=/home/www/p…/. — not writable, so a $HOME-only upload failed
+# and every wp eval (WP Staging's probe) died on the splitting wrapper instead.
+_WPSITE_REMOTE_PHAR=""                      # absolute REMOTE path, set by _remote_wp_prepare
 _WPSITE_WP_BUNDLED=0                        # read by _prod_wp / _remote_wp_cmd
 _WPSITE_WP_PREPARED=""                      # client already probed in this process
+
+# Is <path> safe to embed in a remote command line inside single/double quotes?
+_remote_path_ok() { case "$1" in /*) case "$1" in *[!A-Za-z0-9._/@+-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
+
+# The first writable folder on the server for the bundled phar, printed as an absolute
+# path. Candidates: $HOME/.wpsite → <remote_tmp>/.wpsite (when set and not /tmp) →
+# ${TMPDIR:-/tmp}/wpsite-<uid>. A folder must be ours, not a symlink, and is made 0700
+# (in a shared /tmp nobody else may swap the phar we then run on production). The uid
+# comes from bash's $UID: Mittwald's chroot has no `id` binary.
+_remote_phar_dir() { # ssh_target client
+  local extra out
+  extra="$(wclient_get "$2" remote_tmp 2>/dev/null || true)"
+  # shellcheck disable=SC2088  # ~ is a literal pattern; it is resolved on the SERVER
+  case "$extra" in "~"|"~/"*) _remote_path_ok "/${extra#\~}" || extra="" ;; *) _remote_path_ok "$extra" || extra="" ;; esac
+  # shellcheck disable=SC2016  # expanded on the SERVER
+  out="$(wpsite_ssh "$1" 'WPSITE_PHAR_DIR=1; b='"'$extra'"'
+case "$b" in "~"|"~/"*) b="$HOME${b#\~}" ;; esac
+if [ -n "$b" ] && [ "$b" != /tmp ] && [ "$b" != /tmp/ ]; then b="${b%/}/.wpsite"; else b=""; fi
+u="${UID:-$(id -u 2>/dev/null)}"; [ -n "$u" ] || u="${USER:-x}"
+for d in "$HOME/.wpsite" "$b" "${TMPDIR:-/tmp}/wpsite-$u"; do
+  [ -n "$d" ] || continue
+  [ -L "$d" ] && continue
+  [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || continue
+  [ -O "$d" ] && chmod 700 "$d" 2>/dev/null && [ -w "$d" ] || continue
+  echo "WPSITE_DIR $d"; exit 0
+done
+exit 1' </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^WPSITE_DIR //p' | head -n1 || true)"
+  _remote_path_ok "$out" || return 1
+  printf '%s' "$out"
+}
 
 # Decide host-wp vs bundled phar for <client> and set _WPSITE_WP_BUNDLED. Call once per
 # command AFTER ssh_setup_mux (repeat calls for the same client are free). Never fails:
 # if neither wp-cli boots, it stays on the host's wp so the caller surfaces the real error.
 _remote_wp_prepare() { # client
-  local client="$1" t root cache want have_sum
+  local client="$1" t root cache want have_sum dir
   [ "$_WPSITE_WP_PREPARED" = "$client" ] && return 0
   _WPSITE_WP_PREPARED="$client"
   _WPSITE_WP_BUNDLED=0
@@ -945,20 +980,25 @@ _remote_wp_prepare() { # client
   fi
   _wp_cli_cache_warm || { log_warn "  no local wp-cli.phar to upload (run: wpsite prefetch)"; return 0; }
   cache="$(_wp_cli_cache)"
+  dir="$(_remote_phar_dir "$t" "$client" || true)"
+  if [ -z "$dir" ]; then
+    log_warn "  no writable folder on the server for wp-cli.phar (tried \$HOME/.wpsite, remote_tmp, /tmp)"
+    log_warn "  set clients.$client.remote_tmp in wpsite's registry to a writable folder above the docroot"
+    return 0
+  fi
+  _WPSITE_REMOTE_PHAR="$dir/wp-cli.phar"
   want="$(cksum < "$cache" | awk '{print $1 "-" $2}')"
-  # shellcheck disable=SC2016  # $HOME is the REMOTE one
-  have_sum="$(wpsite_ssh "$t" 'cksum < "$HOME/'"$WPSITE_REMOTE_PHAR"'" 2>/dev/null' </dev/null \
+  have_sum="$(wpsite_ssh "$t" "cksum 2>/dev/null < '$_WPSITE_REMOTE_PHAR'" </dev/null \
     | awk '{print $1 "-" $2}' || true)"
   if [ "$want" != "$have_sum" ]; then
-    log_info "  uploading wp-cli.phar to ~/$WPSITE_REMOTE_PHAR ..."
-    # shellcheck disable=SC2016
-    wpsite_ssh "$t" 'p="$HOME/'"$WPSITE_REMOTE_PHAR"'"; mkdir -p "$(dirname "$p")" && cat > "$p.tmp" && mv -f "$p.tmp" "$p"' < "$cache" \
-      || { log_warn "  could not upload wp-cli.phar to the remote home"; return 0; }
+    log_info "  uploading wp-cli.phar to $_WPSITE_REMOTE_PHAR ..."
+    wpsite_ssh "$t" "cat > '$_WPSITE_REMOTE_PHAR.tmp' && mv -f '$_WPSITE_REMOTE_PHAR.tmp' '$_WPSITE_REMOTE_PHAR'" < "$cache" \
+      || { log_warn "  could not upload wp-cli.phar to $dir"; return 0; }
   fi
   _WPSITE_WP_BUNDLED=1
   if wpsite_ssh "$t" "cd '$root' && $(_remote_wp_cmd) core version --allow-root >/dev/null 2>&1" </dev/null \
      && _remote_wp_args_ok "$t" "$root" "$(_remote_wp_cmd)"; then
-    log_warn "  using bundled wp-cli (~/$WPSITE_REMOTE_PHAR) for $client"
+    log_warn "  using bundled wp-cli ($_WPSITE_REMOTE_PHAR) for $client"
   else
     _WPSITE_WP_BUNDLED=0
     log_warn "  the bundled wp-cli does not boot the site either — keeping the host's wp"
@@ -975,12 +1015,10 @@ _remote_wp_args_ok() { # ssh_target wp_root wp_cmd
     | tr -d '\r' | grep -qx 'WPSITE ARGS OK'
 }
 
-# The remote command that invokes wp-cli, as a string for a remote shell (the $HOME
-# expands on the SERVER). Plain `wp` unless _remote_wp_prepare selected the bundled phar.
+# The remote command that invokes wp-cli, as a string for a remote shell. Plain `wp` unless _remote_wp_prepare selected the bundled phar.
 _remote_wp_cmd() {
   if [ "${_WPSITE_WP_BUNDLED:-0}" = 1 ]; then
-    # shellcheck disable=SC2016  # $HOME is the REMOTE one
-    printf 'php -d memory_limit=512M -d max_execution_time=300 "$HOME/%s"' "$WPSITE_REMOTE_PHAR"
+    printf 'php -d memory_limit=512M -d max_execution_time=300 "%s"' "$_WPSITE_REMOTE_PHAR"
   else
     printf 'wp'
   fi

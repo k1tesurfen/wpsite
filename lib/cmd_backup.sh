@@ -24,10 +24,10 @@ _backup_remote_script() {
   cat <<'REMOTE_EOF'
     set -e
     # Host wp unusable (Plesk chroot, see _remote_wp_prepare) — use the phar wpsite
-    # uploaded instead. A FUNCTION, so every wp call below, including the
+    # uploaded instead (absolute path). A FUNCTION, so every wp call below, including the
     # `command -v wp` check and the ones inside $(...), picks it up unchanged.
     if [ -n "${WPSITE_WP_PHAR:-}" ]; then
-      wp() { php -d memory_limit=512M -d max_execution_time=300 "$HOME/$WPSITE_WP_PHAR" "$@"; }
+      wp() { php -d memory_limit=512M -d max_execution_time=300 "$WPSITE_WP_PHAR" "$@"; }
     fi
     # identify (ImageMagick) is only needed to measure media for placeholders.
     REQUIRED="wp tar"; [ -z "$FULL_BACKUP" ] && REQUIRED="$REQUIRED identify"
@@ -215,7 +215,7 @@ _backup_one_client() { # client full_flag persist_flag
   mkdir -p "$dest"
 
   _remote_wp_prepare "$client"
-  local wp_phar=""; [ "$_WPSITE_WP_BUNDLED" = 1 ] && wp_phar="$WPSITE_REMOTE_PHAR"
+  local wp_phar=""; [ "$_WPSITE_WP_BUNDLED" = 1 ] && wp_phar="$_WPSITE_REMOTE_PHAR"
 
   # The remote script is piped to `bash -s` over stdin — no embedding in a command
   # argument (its quotes/heredocs stay safe), no tmux. Output streams live.

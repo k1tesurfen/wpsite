@@ -247,7 +247,7 @@ _td_meta() { # folder domain-url
     "$PHPLOG" "$STUB/wp" > "$STUB/php"
   chmod +x "$STUB/php"
   { printf 'WP_ROOT=%q\nREMOTE_TMP=%q\nFULL_BACKUP=1\nBACKUP_MODE=full\nSWEEP_BASE=\nSWEEP_PREFIX=x\nWPSITE_WP_PHAR=%q\nHOME=%q\nexport WP_ROOT REMOTE_TMP FULL_BACKUP BACKUP_MODE SWEEP_BASE SWEEP_PREFIX WPSITE_WP_PHAR HOME\n' \
-      "$ROOT" "$OUT" ".wpsite/wp-cli.phar" "$BATS_TEST_TMPDIR/home"
+      "$ROOT" "$OUT" "$BATS_TEST_TMPDIR/home/.wpsite/wp-cli.phar" "$BATS_TEST_TMPDIR/home"
     _backup_remote_script
   } | env PATH="$STUB:$PATH" bash -s
   grep -q "$BATS_TEST_TMPDIR/home/.wpsite/wp-cli.phar db export" "$PHPLOG"

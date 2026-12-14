@@ -215,6 +215,7 @@ EOF
   wpsite_ssh() { shift; case "$*" in
     *SSH_OK*)       echo SSH_OK ;;
     *"for cmd in"*) printf "tar: OK\nphp: OK\n" ;;
+    *WPSITE_PHAR_DIR*) echo "WPSITE_DIR /home/u/.wpsite" ;;
     *"[ -d "*)      return 0 ;;
     cksum*)         return 1 ;;
     *"cat >"*)      cat >/dev/null ;;
