@@ -89,6 +89,8 @@ setup() {
     printf 'name,version,update\n' > "$BATS_TEST_TMPDIR/$s.after.csv"
   done
   client_domain() { printf '%s' bluebase5.com; }
+  client_domains() { printf '%s\n' bluebase5.com; }   # what the apply report reads
+  client_get() { :; }                                  # no mandos `domain` set
   _report_pdf() { :; }
   run _write_client_report_de bluebase "20260101_123045" 6.5.0 6.5.0 "$BATS_TEST_TMPDIR" domain
   [ "$status" -eq 0 ]
