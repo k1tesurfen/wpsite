@@ -587,6 +587,15 @@ _cloud_domain_from_meta() { # client
 # backups. This is what the CUSTOMER-facing report is named after and headed with —
 # the client id stays our internal reference. Falls back to the id when no backup
 # has recorded a domain yet.
+# The backup id a site's replica was built from (written by a successful build into its
+# docker dir). Empty when unknown: not built, or built before the marker existed.
+WPSITE_BUILT_FROM_FILE=".wpsite-built-from"
+target_built_from() { # site
+  local f; f="$(target_docker_dir "$1" 2>/dev/null || true)/$WPSITE_BUILT_FROM_FILE"
+  [ -f "$f" ] && head -n1 "$f"
+  return 0
+}
+
 client_domain() { # client
   local domain; domain="$(_cloud_domain_from_meta "$1")"
   [ -n "$domain" ] || domain="$1"

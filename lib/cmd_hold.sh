@@ -70,8 +70,17 @@ cmd_manual() { _client_list_cmd manual "$WPSITE_MANUAL_MAP" item   "$@"; }
 
 # Access fields live in mandos; everything else in wpsite's registry.
 _show_value() { # client key
+  local d
   case "$2" in
     ssh|wp_root|cloud_folder) client_get "$1" "$2" ;;
+    # The live domain: mandos's `domain` when set, else the newest backup's SOURCE_HOME.
+    # Empty (never the id) when neither knows it — the GUI's client page reads this.
+    domain)
+      d="$(client_get "$1" domain)"
+      [ -n "$d" ] || d="$(_cloud_domain_from_meta "$1" || true)"
+      [ -z "$d" ] || printf '%s\n' "$d" ;;
+    # Which backup the local replica was built from (empty = unknown / not built).
+    built_from) target_built_from "$1" ;;
     *) wclient_get "$1" "$2" ;;
   esac
   return 0

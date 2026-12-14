@@ -129,6 +129,12 @@ cstrict() {
     echo __REACHED__'
 }
 
+@test "target_built_from: no replica / no marker -> empty, does not abort" {
+  command -v yq >/dev/null 2>&1 || skip "yq not installed"
+  cstrict 'target_built_from acme; v="$(target_built_from acme)"; [ -z "$v" ] || exit 99'
+  [ "$status" -eq 0 ]; [[ "$output" == *__REACHED__* ]]
+}
+
 @test "_cloud_sync_client: cloud unconfigured -> warns, does not abort" {
   command -v yq >/dev/null 2>&1 || skip "yq not installed"
   cstrict '_cloud_sync_client acme'

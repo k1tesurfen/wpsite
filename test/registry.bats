@@ -204,6 +204,25 @@ EOF
   [[ "$output" == *"no production access"* ]]
 }
 
+@test "show domain: mandos domain first, else the newest backup's SOURCE_HOME, else empty" {
+  run cmd_show acme domain
+  [ "$status" -eq 0 ]; [ -z "$output" ]
+  local b="$BASE/clients/acme/backups/20260101_120000"
+  mkdir -p "$b"; : > "$b/db.sql"; : > "$b/wp-content.tar.gz"
+  printf 'SOURCE_HOME=https://www.acme-live.de/\n' > "$b/meta.env"
+  run cmd_show acme domain;  [ "$output" = "acme-live.de" ]
+  client_set acme domain acme.example
+  run cmd_show acme domain;  [ "$output" = "acme.example" ]
+}
+
+@test "show built_from: the backup id a successful build recorded, empty before" {
+  run cmd_show acme built_from
+  [ "$status" -eq 0 ]; [ -z "$output" ]
+  mkdir -p "$BASE/clients/acme/docker"
+  printf '20261212_101500\n' > "$BASE/clients/acme/docker/$WPSITE_BUILT_FROM_FILE"
+  run cmd_show acme built_from;  [ "$output" = "20261212_101500" ]
+}
+
 # --- migration -------------------------------------------------------------------------
 
 @test "migrate-registry: dry run changes nothing and lists exactly the plan" {

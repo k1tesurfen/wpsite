@@ -1108,6 +1108,10 @@ _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
   if docker exec "$app_c" wp --allow-root --path=/var/www/html --skip-plugins --skip-themes \
        core is-installed >/dev/null 2>&1; then
     _warn_if_core_older "$app_c" "$wp_version"
+    # Which backup this replica is — read back by `wpsite show <c> built_from` (the GUI
+    # flags a replica older than the newest backup: rehearsing on it plans another run
+    # than apply would). Written only here, after a SUCCESSFUL build.
+    printf '%s\n' "$(basename "$latest")" > "$docker_dir/$WPSITE_BUILT_FROM_FILE" 2>/dev/null || true
     log_ok "SUCCESS: $local_url is live."
   else
     log_warn "Build finished, but WordPress does not report as installed — the replica is likely broken."
