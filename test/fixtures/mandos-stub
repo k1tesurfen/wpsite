@@ -50,6 +50,11 @@ case "$group" in
   cloud)
     case "${1:-}" in
       base) _untilde "$(yq -r '.cloud_base // ""' "$cfg" 2>/dev/null || true)" ;;
+      follow) # <client> <domain>: only to a project folder that exists (like real mandos)
+             b="$(_untilde "$(yq -r '.cloud_base // ""' "$cfg" 2>/dev/null || true)")"
+             [ -n "$b" ] && [ -d "$b/${3:-}" ] || { echo "mandos: there is no project folder ${3:-} — nothing changed" >&2; exit 1; }
+             printf '%s\n' "${2:-} ${3:-}" >> "${MANDOS_STUB_FOLLOWLOG:-/dev/null}"
+             yq -i ".clients.\"${2:-}\".cloud_folder = \"${3:-}\" | .clients.\"${2:-}\".domain = \"${3:-}\"" "$cfg" ;;
       *) echo "stub mandos: unknown cloud subcommand: ${1:-}" >&2; exit 2 ;;
     esac
     ;;

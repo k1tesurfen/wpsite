@@ -193,6 +193,18 @@ _td_meta() { # folder domain-url
   [ "$output" = "new-domain.de" ]
 }
 
+@test "track_domain: goes through mandos cloud follow (team clients change in the team file)" {
+  _td_setup
+  export MANDOS_STUB_FOLLOWLOG="$BATS_TEST_TMPDIR/follow.log"
+  client_set acme cloud_folder old-domain.de
+  mkdir -p "$CB/new-domain.de"
+  _td_meta 20260101_120000 https://www.new-domain.de/
+  _backup_track_domain acme 20260101_120000
+  [ "$(cat "$MANDOS_STUB_FOLLOWLOG")" = "acme new-domain.de" ]
+  run client_get acme domain
+  [ "$output" = "new-domain.de" ]
+}
+
 @test "track_domain: pinned + site still on *.wird.cool (no folder) -> keeps pin" {
   _td_setup
   client_set acme cloud_folder schatz-gruppe.de

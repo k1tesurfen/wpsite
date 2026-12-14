@@ -281,11 +281,16 @@ _backup_track_domain() { # client folder
   [ -n "$domain" ] || return 0
   [ "$domain" = "$current" ] && return 0            # already tracking it
   [ -d "$cbase/$domain" ] || return 0               # new domain has no folder → leave the pin (still under construction)
-  # The site now lives on a domain with its own project folder — follow it. Guard the
-  # write so an unreachable team config can never abort the backup.
-  _client_file >/dev/null || return 0
-  client_set "$client" cloud_folder "$domain"
-  log_ok "  domain change detected → cloud_folder remapped: $current → $domain"
+  # The site now lives on a domain with its own project folder — follow it. mandos does
+  # it (`mandos cloud follow`, newer than 0.5.0): for a team client in the TEAM file, so the next
+  # import doesn't undo it — a local `client set` alone would flip back at every sync.
+  # Older mandos / team file not writable: the local write as before. Guarded so an
+  # unreachable registry can never abort the backup.
+  if _mandos cloud follow "$client" "$domain" 2>/dev/null; then
+    log_ok "  domain change detected → project folder now $domain (was $current)"
+  elif _client_file >/dev/null && client_set "$client" cloud_folder "$domain"; then
+    log_ok "  domain change detected → cloud_folder remapped on this Mac only: $current → $domain"
+  fi
   return 0
 }
 
