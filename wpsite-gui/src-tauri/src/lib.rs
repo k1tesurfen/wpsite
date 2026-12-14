@@ -25,12 +25,6 @@ fn set_dock_icon() {
     unsafe { app.setApplicationIconImage(Some(&image)) };
 }
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 // Augmented PATH so the GUI finds Homebrew + /usr/local tools regardless of how it
 // was launched (Finder gives a bare PATH). Mirrors the value used on every Command.
 const AUG_PATH: &str = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin";
@@ -132,33 +126,93 @@ fn check_prerequisites() -> Vec<Prerequisite> {
         .collect()
 }
 
+// One client in the sidebar. `registered` = in wpsite's own registry; false = mandos has
+// access but wpsite doesn't know it yet (it joins with its first passing test / backup).
+#[derive(serde::Serialize)]
+struct ClientEntry {
+    name: String,
+    registered: bool,
+}
+
 #[tauri::command]
-fn get_clients() -> Result<Vec<String>, String> {
+fn get_clients() -> Result<Vec<ClientEntry>, String> {
     // Ask the CLI for the client names — it is the source of truth (wpsite's own registry
     // on Google Drive). `wpsite list --names` prints one name per line to stdout and
     // degrades to empty (with a stderr warning) when Drive is unmounted.
     let output = Command::new("/usr/local/bin/wpsite")
         .arg("list")
         .arg("--names")
-        .env("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
+        .env("PATH", AUG_PATH)
         .output();
-    let mut names = parse_name_lines(output)?;
+    let mut entries: Vec<ClientEntry> = parse_name_lines(output)?
+        .into_iter()
+        .map(|name| ClientEntry { name, registered: true })
+        .collect();
 
     // Plus the clients mandos has access to that aren't in wpsite yet (the registries are
     // not linked; a client joins wpsite with its first backup). Listing them lets the user
     // start that first backup from here. Best-effort: a failure just shows fewer clients.
     let unregistered = Command::new("/usr/local/bin/wpsite")
         .args(["list", "--unregistered"])
-        .env("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
+        .env("PATH", AUG_PATH)
         .output();
     if let Ok(extra) = parse_name_lines(unregistered) {
         for n in extra {
-            if !names.contains(&n) {
-                names.push(n);
+            if !entries.iter().any(|e| e.name == n) {
+                entries.push(ClientEntry { name: n, registered: false });
             }
         }
     }
-    Ok(names)
+    Ok(entries)
+}
+
+// The client page's facts: the live domain (`wpsite show <c> domain`: mandos's domain,
+// else the newest backup's; mandos directly for a client wpsite doesn't know yet), the SSH
+// target (mandos — empty when mandos/Drive is unavailable) and the complete on-disk
+// backups, newest first.
+#[derive(serde::Serialize)]
+struct ClientInfo {
+    domain: String,
+    ssh: String,
+    backups: Vec<String>,
+    built_from: String,
+}
+
+#[tauri::command]
+fn get_client_info(client: String) -> ClientInfo {
+    let backups = parse_name_lines(
+        Command::new("/usr/local/bin/wpsite")
+            .args(["list", "--backups", &client])
+            .env("PATH", AUG_PATH)
+            .output(),
+    )
+    .unwrap_or_default();
+    let mut domain = Command::new("/usr/local/bin/wpsite")
+        .args(["show", &client, "domain"])
+        .env("PATH", AUG_PATH)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if domain.is_empty() {
+        domain = mandos_value(&["client", "get", &client, "domain"]);
+    }
+    // Which backup the local replica was built from (empty = unknown / not built).
+    let built_from = Command::new("/usr/local/bin/wpsite")
+        .args(["show", &client, "built_from"])
+        .env("PATH", AUG_PATH)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    ClientInfo {
+        built_from,
+        domain,
+        ssh: mandos_value(&["client", "get", &client, "ssh"]),
+        backups,
+    }
 }
 
 // Local client folders whose client mandos no longer has (`wpsite orphans --porcelain`:
@@ -264,6 +318,7 @@ fn get_redirects(client: String) -> Result<Vec<Redirect>, String> {
 struct SiteStatus {
     name: String,
     state: String,
+    url: String,
     admin_url: String,
 }
 
@@ -324,6 +379,7 @@ fn get_site_statuses() -> Result<Vec<SiteStatus>, String> {
                     Some(SiteStatus {
                         name: name.to_string(),
                         state: state.to_string(),
+                        url: base.to_string(),
                         admin_url,
                     })
                 })
@@ -399,7 +455,7 @@ fn run_wpsite_command(
             Err(e) => {
                 let err_msg = format!("wpsite konnte nicht gestartet werden: {}", e);
                 let _ = app.emit("wpsite-log", format!("Fehler: {}\n", err_msg));
-                let _ = app.emit("wpsite-finished", ());
+                let _ = app.emit("wpsite-finished", None::<i32>);
                 return;
             }
         };
@@ -436,24 +492,24 @@ fn run_wpsite_command(
         let _ = stdout_handle.join();
         let _ = stderr_handle.join();
 
-        // Wait for process to exit
-        let status = child.wait();
-        match status {
+        // The exit code goes with wpsite-finished: the GUI judges the outcome from it
+        // (plus the output) for the result card; None = no code (killed / wait failed).
+        let code: Option<i32> = match child.wait() {
+            Ok(s) if s.success() => {
+                let _ = app.emit("wpsite-log", "Befehl erfolgreich abgeschlossen.\n".to_string());
+                Some(0)
+            }
             Ok(s) => {
-                let exit_msg = if s.success() {
-                    format!("Befehl erfolgreich abgeschlossen.\n")
-                } else {
-                    format!("Befehl mit Status beendet: {}\n", s)
-                };
-                let _ = app.emit("wpsite-log", exit_msg);
+                let _ = app.emit("wpsite-log", format!("Befehl mit Status beendet: {}\n", s));
+                s.code()
             }
             Err(e) => {
                 let _ = app.emit("wpsite-log", format!("Fehler beim Warten auf den Prozess: {}\n", e));
+                None
             }
-        }
+        };
 
-        // Notify frontend that command finished
-        let _ = app.emit("wpsite-finished", ());
+        let _ = app.emit("wpsite-finished", code);
     });
 
     Ok(())
@@ -572,7 +628,7 @@ pub fn run() {
             set_dock_icon();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet, get_clients, get_orphans, get_dev_sites, get_backups, get_redirects, get_site_statuses, run_wpsite_command, prefetch_if_needed, get_setup_status, check_prerequisites, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![get_clients, get_client_info, get_orphans, get_dev_sites, get_backups, get_redirects, get_site_statuses, run_wpsite_command, prefetch_if_needed, get_setup_status, check_prerequisites, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

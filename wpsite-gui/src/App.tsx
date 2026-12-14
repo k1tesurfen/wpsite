@@ -1,522 +1,465 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { RefreshCw, Folder, FlaskConical, Settings, ExternalLink, Trash2, Plus, Upload } from "lucide-react";
+import Icon from "./Icon";
 import SetupScreen from "./SetupScreen";
+import RedirectsView from "./RedirectsView";
+import ResultBar, { Outcome, ResultTab, Status } from "./ResultBar";
+import { ActionButton, Fact, MoreMenu, MenuItem } from "./ClientProfile";
+import { Acts, RunResult, Spec, applyOutcome, describe, judge, runningOutcome } from "./outcomes";
 import "./App.css";
+
+// The visual language, window chrome, result bar and building blocks are shared with the
+// mandos GUI (~/git/mandos/mandos-gui) — change them there and here together.
+// German UI: the production site is "LIVE", updates are "Update" (never "Produktion" /
+// "Aktualisieren").
+
+interface ClientEntry {
+  name: string;
+  registered: boolean; // false = mandos has access, wpsite doesn't know it yet
+}
 
 interface SiteStatus {
   name: string;
-  state: string;       // docker container state: running | exited | …
-  admin_url: string;   // set only for running (reachable) sites
+  state: string;     // docker container state: running | exited | …
+  url: string;       // http://<host>
+  admin_url: string; // set only for running (reachable) sites
 }
 
-// One wpsite-managed .htaccess redirect (from `wpsite redirect list --porcelain`).
-interface RedirectRule {
-  source: string;
-  target: string;
-  code: string;
-  regex: boolean;
+interface ClientInfo {
+  domain: string;
+  ssh: string;
+  backups: string[]; // complete on-disk backup ids, newest first
+  built_from: string; // backup id the replica was built from ("" = unknown / not built)
 }
 
-type ActiveTab = "client" | "dev" | "global";
+type View = "client" | "dev" | "clone" | "redirects" | "new" | "system" | "orphans";
 
-interface CommandDescription {
-  name: string;
-  cmd: string;
-  description: string;
-  destructive?: boolean;
-  form?: "clone" | "new";    // needs an input form (name / options) before running
-  redirect?: boolean;        // opens the redirect-management modal instead of running
-  // Precondition on the selected site's local state — the card is disabled otherwise:
-  //   "built"   → a replica exists (running or stopped)
-  //   "running" → the replica is up
-  //   "stopped" → built but not running
-  requires?: "built" | "running" | "stopped";
+interface Confirm {
+  title: string;
+  lead: ReactNode;
+  note: string;
+  word: string;    // what has to be typed
+  button: string;
+  run: () => void;
 }
 
-// A DNS-label-safe site name (mirrors the CLI's _valid_site_name): lowercase
-// letters, digits and hyphens, not starting/ending with a hyphen.
+// A DNS-label-safe site name (mirrors the CLI's _valid_site_name).
 const SITE_NAME_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
+const NEW_PHP = ["8.4", "8.3", "8.2", "8.1"]; // first = WPSITE_NEW_PHP_DEFAULT
+const noAutofix = { autoCorrect: "off", autoCapitalize: "off", autoComplete: "off", spellCheck: false } as const;
+
+// Backup ids are capture timestamps: YYYYMMDD_HHMMSS(-permanent).
+function backupDate(id: string): Date | null {
+  const m = id.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/);
+  return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
+}
+function backupLabel(id: string): string {
+  const d = backupDate(id);
+  if (!d) return id;
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  const when = d.toLocaleString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const ago = days <= 0 ? "heute" : days === 1 ? "gestern" : `vor ${days} Tagen`;
+  return `${when} (${ago})${id.endsWith("-permanent") ? " · dauerhaft" : ""}`;
+}
 
 function App() {
-  const [clients, setClients] = useState<string[]>([]);
+  const [clients, setClients] = useState<ClientEntry[]>([]);
   const [devSites, setDevSites] = useState<string[]>([]);
   // Local folders of clients mandos no longer has; "Behalten" hides one for this session.
   const [orphans, setOrphans] = useState<{ id: string; name: string }[]>([]);
   const [keptOrphans, setKeptOrphans] = useState<string[]>([]);
   const [siteStatuses, setSiteStatuses] = useState<SiteStatus[]>([]);
+  const statusesRef = useRef<SiteStatus[]>([]);
+  statusesRef.current = siteStatuses;
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveTab>("client");
-  const [selectedClient, setSelectedClient] = useState<string | null>(null);
-  const [selectedDev, setSelectedDev] = useState<string | null>(null);
+
+  const [view, setView] = useState<View>("system");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [info, setInfo] = useState<ClientInfo | null>(null);
+
   const [logs, setLogs] = useState<string>("");
   const [isRunning, setIsRunning] = useState<boolean>(false);
+  const runningRef = useRef(false);
+  const [runningTarget, setRunningTarget] = useState<string | null>(null);
+  const [result, setResult] = useState<Outcome | null>(null);
+  const [tab, setTab] = useState<ResultTab>("result");
+  // Per site + action: how its last run ended (the dot on the buttons).
+  const [marks, setMarks] = useState<Record<string, Status>>({});
+  const markOf = (action: string) => (selected ? marks[`${selected}:${action}`] : undefined);
+  // The streaming command in flight: its output so far, and who waits for the end.
+  const pending = useRef<{ out: string; done: (r: RunResult) => void } | null>(null);
+  const [tick, setTick] = useState(0); // bumped after every command → reload page data
 
-  // First-run onboarding gate: null while checking, true → show the setup screen,
-  // false → the machine is configured, show the app. A ref mirrors it so the (once-
-  // registered) finished-event listener can re-check status after `wpsite setup` runs.
+  // First-run onboarding gate: null while checking, true → setup screen, false → app.
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const needsSetupRef = useRef<boolean | null>(null);
   needsSetupRef.current = needsSetup;
 
-  // Destructive operations safety (type-the-name confirm)
-  const [confirmOp, setConfirmOp] = useState<CommandDescription | null>(null);
-  const [confirmInput, setConfirmInput] = useState<string>("");
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [confirmInput, setConfirmInput] = useState("");
 
-  // Input form for clone / new (needs a name + options)
-  const [formOp, setFormOp] = useState<CommandDescription | null>(null);
-  const [formName, setFormName] = useState<string>("");
-  const [formLight, setFormLight] = useState<boolean>(false);
-  const [formBackups, setFormBackups] = useState<string[]>([]); // existing backups to clone from
-  const [formBackup, setFormBackup] = useState<string>("");     // "" = fresh backup from server
+  // Forms
+  const [cloneName, setCloneName] = useState("");
+  const [cloneBackup, setCloneBackup] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newPhp, setNewPhp] = useState(NEW_PHP[0]);
+  const [injFrom, setInjFrom] = useState("");
+  const [injSlug, setInjSlug] = useState("");
+  const [injActivate, setInjActivate] = useState(true);
 
-  // Redirect-management modal (production .htaccess). Open for one client at a time.
-  const [redirectClient, setRedirectClient] = useState<string | null>(null);
-  const redirectClientRef = useRef<string | null>(null);
-  redirectClientRef.current = redirectClient;
-  const [redirects, setRedirects] = useState<RedirectRule[]>([]);
-  const [redirectsLoading, setRedirectsLoading] = useState<boolean>(false);
-  const [redirectsError, setRedirectsError] = useState<string | null>(null);
-  const [rdSource, setRdSource] = useState<string>("");
-  const [rdTarget, setRdTarget] = useState<string>("");
-  const [rdCode, setRdCode] = useState<string>("301");
-  const [rdDeactivate, setRdDeactivate] = useState<boolean>(false);
-  const [rdReplace, setRdReplace] = useState<boolean>(false);
+  // Self-update (GitHub Releases): checked once at start; installing restarts the app.
+  const [update, setUpdate] = useState<{ version: string; current: string } | null>(null);
+  const [updating, setUpdating] = useState(false);
 
-  const terminalRef = useRef<HTMLPreElement>(null);
+  const log = (s: string) => setLogs((p) => p + s);
 
-  // The currently selected target (client or dev site), or null on the global tab.
-  const currentTarget =
-    activeTab === "client" ? selectedClient : activeTab === "dev" ? selectedDev : null;
+  // ---- derived site state ---------------------------------------------------
 
-  // Sites that are BUILT (have a container) vs the RUNNING subset (name -> admin URL).
-  const builtSites = new Set(siteStatuses.map((s) => s.name));
-  const runningAdminUrls = new Map(
-    siteStatuses.filter((s) => s.state === "running").map((s) => [s.name, s.admin_url]),
-  );
+  const clientNames = clients.map((c) => c.name);
+  const statusOf = (n: string | null) => (n ? siteStatuses.find((s) => s.name === n) : undefined);
+  const st = statusOf(selected);
+  const built = !!st;
+  const running = st?.state === "running";
+  const entry = clients.find((c) => c.name === selected);
+  const unregistered = !!entry && !entry.registered;
+  const backups = info?.backups || [];
+  const visibleOrphans = orphans.filter((o) => !keptOrphans.includes(o.id));
+  // Is the replica the newest backup? A rehearsal on an older one plans another run than
+  // apply would. "-permanent" is only a retention flag, the same backup.
+  const idBase = (id: string) => id.replace(/-permanent$/, "");
+  const builtFrom = info?.built_from || "";
+  const replica: "none" | "current" | "stale" | "unknown" =
+    !built ? "none"
+    : !builtFrom ? "unknown"
+    : backups[0] && idBase(builtFrom) !== idBase(backups[0]) ? "stale"
+    : "current";
 
-  // Whether a command can run against the currently selected site (state precondition).
-  const targetBuilt = currentTarget ? builtSites.has(currentTarget) : false;
-  const targetRunning = currentTarget ? runningAdminUrls.has(currentTarget) : false;
-  const cmdAvailable = (c: CommandDescription): boolean => {
-    switch (c.requires) {
-      case "running": return targetRunning;
-      case "stopped": return targetBuilt && !targetRunning;
-      case "built": return targetBuilt;
-      default: return true;
-    }
-  };
-  const unavailableReason = (c: CommandDescription): string | undefined => {
-    switch (c.requires) {
-      case "running": return "Nur verfügbar, wenn die Seite läuft.";
-      case "stopped": return "Nur verfügbar, wenn die Seite gebaut, aber gestoppt ist.";
-      case "built": return "Nur verfügbar, wenn die Seite gebaut ist.";
-      default: return undefined;
-    }
-  };
+  // ---- data loading -----------------------------------------------------------
 
-  // Open a running site's admin (backend) in the default browser.
-  const openSite = async (url: string) => {
-    try {
-      await openUrl(url);
-    } catch (err: any) {
-      setLogs((prev) => prev + `\n[Fehler]: Browser konnte nicht geöffnet werden: ${err}\n`);
-    }
-  };
-
-  // Kunden-Aktionen
-  const clientCommands: CommandDescription[] = [
-    { name: "Bauen", cmd: "build", description: "Erstellt die lokale Kopie aus dem neuesten Backup, richtet das Proxy-Routing ein und startet sie unter http://<kunde>.test." },
-    { name: "Backup", cmd: "backup", description: "Lädt ein vollständiges Backup (Datenbank, Plugins, Themes, Medien) vom Live-Server und legt es lokal + in der Cloud ab." },
-    { name: "Klonen", cmd: "clone", form: "clone", description: "Erstellt aus diesem Kunden eine lokale Dev-Seite (Sandbox) – mit frischem Backup. Medien echt (Standard) oder als Platzhalter (leicht)." },
-    { name: "Starten", cmd: "start", requires: "stopped", description: "Startet eine gestoppte lokale Kopie wieder. Die Daten bleiben erhalten." },
-    { name: "Stoppen", cmd: "stop", requires: "running", description: "Hält die laufende lokale Kopie an, ohne Daten zu verlieren – jederzeit wieder startbar." },
-    { name: "Datenbank", cmd: "db", requires: "running", description: "Öffnet die Datenbank der lokalen Kopie im Browser (bereits eingeloggt). Die Kopie muss gebaut und gestartet sein." },
-    { name: "Server testen", cmd: "test", description: "Prüft die SSH-Verbindung, Server-Befehle (tar, php, mysql), Pfade und ob WP-CLI und die Datenbank bereit sind. Nur lesend – jederzeit sicher." },
-    { name: "Update", cmd: "upgrade", requires: "built", description: "Aktualisiert WordPress-Core, Themes und Plugins auf der lokalen Kopie – mit Screenshot-Vergleich vorher/nachher zur Kontrolle." },
-    { name: "Update LIVE", cmd: "apply", destructive: true, description: "Führt das geprobte Update auf dem LIVE-Server des Kunden aus (macht vorher ein frisches Backup). Unwiderruflich – vorher immer lokal mit „Update“ testen!" },
-    { name: "Entfernen", cmd: "destroy", destructive: true, requires: "built", description: "Entfernt die lokale Kopie vollständig – Container, Datenbank-Volume und Proxy-Route. Backups bleiben erhalten." },
-    { name: "Weiterleitungen", cmd: "redirect", redirect: true, description: "Verwaltet die Weiterleitungen in der .htaccess auf dem LIVE-Server (ersetzt das Redirection-Plugin): anzeigen, einzeln hinzufügen, per CSV importieren, aus dem Plugin übernehmen." },
-  ];
-
-  // Dev-Seiten-Aktionen (build/backup/apply gibt es hier nicht – die sind kundenspezifisch)
-  const devCommands: CommandDescription[] = [
-    { name: "Datenbank", cmd: "db", requires: "running", description: "Öffnet die Datenbank der Dev-Seite im Browser (bereits eingeloggt). Die Dev-Seite muss laufen." },
-    { name: "Plugin einbinden", cmd: "inject", requires: "built", description: "Bindet ein lokales Plugin (Standard: ~/git/aule) live in die Dev-Seite ein – Änderungen sind sofort sichtbar." },
-    { name: "Starten", cmd: "start", requires: "stopped", description: "Startet eine gestoppte Dev-Seite wieder. Die Daten bleiben erhalten." },
-    { name: "Stoppen", cmd: "stop", requires: "running", description: "Hält die laufende Dev-Seite an, ohne Daten zu verlieren – jederzeit wieder startbar." },
-    { name: "Entfernen", cmd: "destroy", destructive: true, description: "Entfernt die Dev-Seite vollständig – Container, Datenbank-Volume, Proxy-Route und Konfigurations-Eintrag." },
-  ];
-
-  // Globale Aktionen. Hinweis: Kunden anlegen/bearbeiten/entfernen und die
-  // Rechner-Einrichtung laufen jetzt über das separate `mandos`-Tool, nicht hier.
-  const globalCommands: CommandDescription[] = [
-    { name: "Neue Dev-Seite", cmd: "new", form: "new", description: "Erstellt eine frische, leere Dev-Seite (WordPress-Neuinstallation) unter http://<name>.test." },
-    { name: "Status", cmd: "status", description: "Zeigt alle laufenden lokalen Kopien und ihre Adressen." },
-    { name: "Alle stoppen", cmd: "stop --all", description: "Hält alle laufenden lokalen Kopien auf einmal an (Daten bleiben erhalten)." },
-    { name: "Systemcheck", cmd: "doctor", description: "Prüft Abhängigkeiten, den Docker-Dienst, die Team-Konfiguration und ob Google Drive erreichbar ist." },
-    { name: "Proxy-Status", cmd: "proxy status", description: "Zeigt den Status des gemeinsamen Traefik-Proxys und der *.test-DNS-Auflösung." },
-    { name: "Mail-Status", cmd: "mail status", description: "Zeigt den Status von Mailpit, das alle E-Mails der lokalen Kopien abfängt (Postfach unter localhost:8025)." },
-  ];
-
-  // Fetch clients + dev sites from backend, pruning any selection that vanished.
   const refreshSites = async () => {
     try {
       const [cl, dv] = await Promise.all([
-        invoke<string[]>("get_clients"),
+        invoke<ClientEntry[]>("get_clients"),
         invoke<string[]>("get_dev_sites"),
       ]);
       setClients(cl);
       setDevSites(dv);
       setError(null);
-      setSelectedClient((prev) => (prev && cl.includes(prev) ? prev : cl[0] ?? null));
-      setSelectedDev((prev) => (prev && dv.includes(prev) ? prev : null));
+      // A site that vanished (destroyed, forgotten) drops its page.
+      setSelected((prev) => (prev && (cl.some((c) => c.name === prev) || dv.includes(prev)) ? prev : null));
     } catch (err: any) {
       setError(err.toString());
     }
-    try {
-      setOrphans(await invoke<{ id: string; name: string }[]>("get_orphans"));
-    } catch {
-      setOrphans([]);
-    }
-    // Which sites are running (green dot). Best-effort + independent of the lists:
-    // a docker hiccup should only drop the dots, never break the sidebar.
-    try {
-      const st = await invoke<SiteStatus[]>("get_site_statuses");
-      setSiteStatuses(st);
-    } catch {
-      setSiteStatuses([]);
-    }
+    invoke<{ id: string; name: string }[]>("get_orphans").then(setOrphans).catch(() => setOrphans([]));
+    // Built/running state: best-effort — a docker hiccup only drops the dots.
+    invoke<SiteStatus[]>("get_site_statuses").then(setSiteStatuses).catch(() => setSiteStatuses([]));
   };
 
-  // Read the client's current managed redirects from its LIVE server (a few seconds
-  // over SSH). Best-effort: on failure we show the error but keep the modal usable.
-  const refreshRedirects = async (client: string) => {
-    setRedirectsLoading(true);
-    setRedirectsError(null);
-    try {
-      setRedirects(await invoke<RedirectRule[]>("get_redirects", { client }));
-    } catch (err: any) {
-      setRedirects([]);
-      setRedirectsError(err?.toString() || "Weiterleitungen konnten nicht gelesen werden.");
-    } finally {
-      setRedirectsLoading(false);
-    }
-  };
+  useEffect(() => {
+    if (!selected) setView((v) => (v === "client" || v === "dev" || v === "clone" || v === "redirects" ? "system" : v));
+  }, [selected]);
 
-  const openRedirects = () => {
-    if (!selectedClient) return;
-    setRedirectClient(selectedClient);
-    setRedirects([]);
-    setRedirectsError(null);
-    setRdSource("");
-    setRdTarget("");
-    setRdCode("301");
-    setRdDeactivate(false);
-    setRdReplace(false);
-    refreshRedirects(selectedClient);
-  };
+  // The client page's facts (domain, SSH target, backups) — reloaded after every command.
+  useEffect(() => {
+    setInfo(null);
+    if (!selected || view === "dev" || view === "new" || view === "system" || view === "orphans") return;
+    let stale = false;
+    invoke<ClientInfo>("get_client_info", { client: selected }).then((i) => { if (!stale) setInfo(i); }).catch(() => {});
+    return () => { stale = true; };
+  }, [selected, view === "dev", tick]);
 
-  // A source path must be non-empty; a target too. The CLI normalizes slashes.
-  const rdAddReady = rdSource.trim().length > 0 && rdTarget.trim().length > 0;
-
-  // Run a redirect subcommand against the open client, keeping the modal open (the
-  // wpsite-finished listener re-reads the list). All writes pass --yes (no TTY here).
-  const runRedirect = async (sub: string, extra: string[]) => {
-    if (!redirectClient || isRunning) return;
-    await runCommand(`redirect ${sub}`, redirectClient, [...extra, "--yes"]);
-  };
-
-  const rdAdd = async () => {
-    if (!rdAddReady) return;
-    const src = rdSource.trim();
-    const tgt = rdTarget.trim();
-    setRdSource("");
-    setRdTarget("");
-    await runRedirect("add", [src, tgt, "--code", rdCode]);
-  };
-
-  const rdRemove = async (source: string) => {
-    await runRedirect("remove", [source]);
-  };
-
-  const rdImport = async () => {
-    const picked = await openDialog({
-      multiple: false,
-      directory: false,
-      filters: [{ name: "CSV", extensions: ["csv"] }],
-    });
-    if (typeof picked !== "string") return; // cancelled
-    const flags: string[] = [];
-    if (rdReplace) flags.push("--replace");
-    if (rdDeactivate) flags.push("--deactivate-plugin");
-    await runRedirect("import", [picked, ...flags]);
-  };
-
-  const rdMigrate = async () => {
-    const flags: string[] = [];
-    if (rdReplace) flags.push("--replace");
-    if (rdDeactivate) flags.push("--deactivate-plugin");
-    await runRedirect("migrate", flags);
-  };
-
-  // Decide whether this machine still needs onboarding. Only once it's configured do
-  // we load the site lists + warm the offline caches (both assume base_dir/mandos are set).
   const checkSetup = async (): Promise<boolean> => {
     try {
-      const st = await invoke<{ complete: boolean }>("get_setup_status");
-      setNeedsSetup(!st.complete);
-      return st.complete;
+      const s = await invoke<{ complete: boolean }>("get_setup_status");
+      setNeedsSetup(!s.complete);
+      return s.complete;
     } catch {
-      // If we can't even ask, show setup — it surfaces the missing prerequisites.
-      setNeedsSetup(true);
+      setNeedsSetup(true); // can't even ask → setup surfaces the missing prerequisites
       return false;
     }
   };
 
-  // Self-update (GitHub Releases): checked once at start; installing restarts the app.
-  const [update, setUpdate] = useState<{ version: string; current: string } | null>(null);
-  const [updating, setUpdating] = useState(false);
   useEffect(() => {
     invoke<{ version: string; current: string } | null>("check_update").then(setUpdate).catch(() => {});
+    (async () => {
+      if (await checkSetup()) {
+        refreshSites();
+        invoke("prefetch_if_needed").catch(() => {}); // first launch: warm the offline caches
+      }
+    })();
   }, []);
+
   const installUpdate = async () => {
     setUpdating(true);
     try {
       await invoke("install_update"); // restarts the app on success
     } catch (err: any) {
-      setLogs((p) => p + `\n[Update] ${err}\n`);
+      log(`\n[Update] ${err}\n`);
       setUpdating(false);
     }
   };
 
-  useEffect(() => {
-    (async () => {
-      const done = await checkSetup();
-      if (done) {
-        refreshSites();
-        // First launch only: warm the offline caches (images + wp-cli) in the background.
-        invoke("prefetch_if_needed").catch(() => {});
-      }
-    })();
-  }, []);
-
-  // If the selected dev site disappears (e.g. destroyed), fall back to the client tab.
-  useEffect(() => {
-    if (activeTab === "dev" && !selectedDev) setActiveTab("client");
-  }, [activeTab, selectedDev]);
-
-  // Listen to Tauri backend events for real-time logs and state changes.
-  // NOTE: registering the listeners is async, so under React.StrictMode (which
-  // mounts→unmounts→remounts once in dev) the cleanup can run BEFORE the
-  // `await listen(...)` promises resolve. If we only unlisten inside the cleanup,
-  // that first cleanup is a no-op (handles still undefined), the promise then
-  // resolves leaving an orphaned listener, and the remount registers a second one
-  // — so every "wpsite-log" event fires setLogs twice and each line is doubled.
-  // Guard with a `cancelled` flag: if we were torn down before registration
-  // finished, unlisten immediately when the promise resolves.
+  // Backend event stream (logs + finished with the exit code). The `cancelled` guard
+  // prevents the React.StrictMode double-listener (which doubles every logged line).
   useEffect(() => {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
-
-    async function setupListeners() {
-      const unlistenLog = await listen<string>("wpsite-log", (event) => {
-        setLogs((prev) => prev + event.payload);
+    async function setup() {
+      const un1 = await listen<string>("wpsite-log", (e) => {
+        setLogs((p) => p + e.payload);
+        if (pending.current) pending.current.out += e.payload;
       });
-      const unlistenFinished = await listen<void>("wpsite-finished", () => {
+      const un2 = await listen<number | null>("wpsite-finished", (e) => {
+        const p = pending.current;
+        pending.current = null;
+        runningRef.current = false;
         setIsRunning(false);
-        // During onboarding the only command is `wpsite setup` — re-check status and,
-        // once complete, drop the setup screen and load the app. Otherwise a finished
-        // command may have created/removed a site — refresh the sidebar.
+        setRunningTarget(null);
+        p?.done({ code: e.payload ?? null, output: p.out });
         if (needsSetupRef.current) {
-          (async () => {
-            const done = await checkSetup();
-            if (done) {
-              refreshSites();
-              invoke("prefetch_if_needed").catch(() => {});
-            }
-          })();
+          // Onboarding: the only command is `wpsite setup` — once complete, load the app.
+          checkSetup().then((done) => {
+            if (done) { refreshSites(); invoke("prefetch_if_needed").catch(() => {}); }
+          });
         } else {
           refreshSites();
-          // If the redirect modal is open, re-read the (possibly just-changed) list.
-          if (redirectClientRef.current) refreshRedirects(redirectClientRef.current);
+          setTick((n) => n + 1);
         }
       });
-
-      if (cancelled) {
-        unlistenLog();
-        unlistenFinished();
-        return;
-      }
-      unlisteners.push(unlistenLog, unlistenFinished);
+      if (cancelled) { un1(); un2(); return; }
+      unlisteners.push(un1, un2);
     }
-
-    setupListeners();
-
-    return () => {
-      cancelled = true;
-      unlisteners.forEach((u) => u());
-    };
+    setup();
+    return () => { cancelled = true; unlisteners.forEach((u) => u()); };
   }, []);
 
-  // Auto-scroll terminal on logs change
-  useEffect(() => {
-    if (terminalRef.current) {
-      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-    }
-  }, [logs]);
+  // ---- running commands -------------------------------------------------------
 
-  const executeCommand = async (cmdDesc: CommandDescription) => {
-    if (isRunning) return;
-
-    // The redirect card opens its own management modal (list + add/import/migrate/remove).
-    if (cmdDesc.redirect) {
-      openRedirects();
-      return;
-    }
-
-    // Commands needing an input form (clone, new).
-    if (cmdDesc.form) {
-      setFormOp(cmdDesc);
-      setFormName("");
-      setFormLight(false);
-      setFormBackup("");
-      setFormBackups([]);
-      // For clone, offer the client's existing on-disk backups (so you can clone offline
-      // from one instead of taking a fresh backup).
-      if (cmdDesc.form === "clone" && selectedClient) {
-        try {
-          setFormBackups(await invoke<string[]>("get_backups", { client: selectedClient }));
-        } catch {
-          setFormBackups([]);
-        }
-      }
-      return;
-    }
-
-    if (cmdDesc.destructive) {
-      setConfirmOp(cmdDesc);
-      setConfirmInput("");
-      return;
-    }
-
-    await runCommand(cmdDesc.cmd, currentTarget);
+  const showTerminal = () => setTab("term");
+  const open = (url: string) => openUrl(url).catch((err) => log(`\n[Fehler] Browser konnte nicht geöffnet werden: ${err}\n`));
+  const openAdmin = (name: string) => {
+    const s = statusesRef.current.find((x) => x.name === name);
+    if (s?.admin_url) open(s.admin_url);
+    else if (s?.url) open(s.url);
   };
 
-  const handleConfirmDestructive = async () => {
-    if (!confirmOp || !currentTarget) return;
-
-    if (confirmInput !== currentTarget) {
-      alert(`Bestätigung fehlgeschlagen. Bitte „${currentTarget}“ genau so eingeben.`);
-      return;
-    }
-
-    const cmdToRun = confirmOp.cmd;
-    const target = currentTarget;
-    setConfirmOp(null);
-    setConfirmInput("");
-
-    await runCommand(cmdToRun, target);
-  };
-
-  const nameValid = SITE_NAME_RE.test(formName);
-  const nameTaken = clients.includes(formName) || devSites.includes(formName);
-  const formReady = nameValid && !nameTaken;
-
-  const handleFormSubmit = async () => {
-    if (!formOp || !formReady) return;
-    const op = formOp;
-    const name = formName;
-    const light = formLight;
-    const backup = formBackup;
-    setFormOp(null);
-    setFormName("");
-    setFormLight(false);
-    setFormBackup("");
-    setFormBackups([]);
-
-    if (op.form === "clone") {
-      if (!selectedClient) return;
-      // A chosen backup clones from disk (offline); the light/full media mode is then
-      // fixed by that backup, so --light only applies to a fresh backup.
-      const extra = backup ? [name, "--backup", backup] : light ? [name, "--light"] : [name];
-      await runCommand("clone", selectedClient, extra);
-    } else if (op.form === "new") {
-      await runCommand("new", null, [name]);
-    }
-  };
-
-  const runCommand = async (cmd: string, target: string | null, extra?: string[]) => {
+  // Streams one wpsite command. The result bar shows "running" at once and the judged
+  // outcome at the end — the default judgement, or the caller's (`judgeWith`).
+  const run = async (
+    cmd: string,
+    target: string | null,
+    extra: string[] = [],
+    opts: { judgeWith?: (spec: Spec, r: RunResult, act: Acts) => Outcome; mark?: string } = {},
+  ): Promise<RunResult | null> => {
+    if (runningRef.current) return null;
+    runningRef.current = true;
     setIsRunning(true);
+    setRunningTarget(target);
+    const spec = describe(cmd, target, extra);
+    setResult(runningOutcome(spec));
+    const done = new Promise<RunResult>((resolve) => { pending.current = { out: "", done: resolve }; });
     try {
-      await invoke("run_wpsite_command", { cmd, client: target, extra: extra ?? null });
+      await invoke("run_wpsite_command", { cmd, client: target, extra: extra.length ? extra : null });
     } catch (err: any) {
-      setLogs((prev) => prev + `\n[GUI-Fehler]: Befehl konnte nicht gestartet werden: ${err}\n`);
+      pending.current = null;
+      runningRef.current = false;
       setIsRunning(false);
+      setRunningTarget(null);
+      log(`\n[GUI-Fehler] Befehl konnte nicht gestartet werden: ${err}\n`);
+      setResult({ status: "err", context: spec.context, title: "Der Befehl konnte nicht gestartet werden", text: String(err) });
+      return null;
     }
+    const r = await done;
+    const act: Acts = {
+      terminal: showTerminal,
+      retry: () => run(cmd, target, extra, opts),
+      test: target && clientNames.includes(target) ? () => run("test", target) : undefined,
+    };
+    const o = opts.judgeWith ? opts.judgeWith(spec, r, act) : judge(spec, r, act);
+    setResult(o);
+    const mark = opts.mark ?? cmd.split(" ")[0];
+    if (target) setMarks((m) => ({ ...m, [`${target}:${mark}`]: o.status }));
+    return r;
   };
 
-  const handleClientSelect = (client: string) => {
-    if (isRunning) return;
-    setActiveTab("client");
-    setSelectedClient(client);
+  // Commands whose success card offers the obvious next step.
+  const withOpen = (name: string) => (spec: Spec, r: RunResult, act: Acts) =>
+    judge(spec, r, act, { ok: [{ label: "Backend öffnen", icon: "dashboard", onClick: () => openAdmin(name) }] });
+
+  const doBuild = (name: string) => run("build", name, [], { judgeWith: withOpen(name) });
+  const doStart = (name: string) => run("start", name, [], { judgeWith: withOpen(name) });
+  const doStop = (name: string) => run("stop", name);
+  const doDb = (name: string) => run("db", name);
+  const doBackup = (name: string) => run("backup", name);
+  const doTest = (name: string) => run("test", name);
+  const doReview = (name: string) => run("review", name);
+  const doReport = (name: string) => run("report", name);
+  const doUpgrade = (name: string) => run("upgrade", name, [], {
+    judgeWith: (spec, r, act) => judge(spec, r, act, {
+      ok: [{ label: "Vergleich ansehen", icon: "compare", onClick: () => doReview(name) }],
+      err: [{ label: "Vergleich ansehen", icon: "compare", ghost: true, onClick: () => doReview(name) }],
+    }),
+  });
+  const doApplyCheck = (name: string) => run("apply", name, ["--check"], { mark: "apply-check" });
+  const doApply = (name: string) => run("apply", name, [], {
+    judgeWith: (spec, r, act) => applyOutcome(spec, r, {
+      ...act, report: () => doReport(name), maintenance: () => run("maintenance", name, ["status"]),
+    }),
+  });
+
+  const ask = (c: Confirm) => { setConfirm(c); setConfirmInput(""); };
+  const askApply = (name: string) => ask({
+    title: "Update LIVE",
+    lead: <>Das geprobte Update wird jetzt auf dem <strong>LIVE-Server</strong> von <strong>{name}</strong> ausgeführt.</>,
+    note: "wpsite prüft den Server vorab, legt eine WP-Staging-Sicherung und ein frisches Backup an, schaltet den Wartungsmodus ein und prüft am Ende jede Seite. Vorher immer lokal mit „Update proben“ testen!",
+    word: name, button: "Update LIVE starten", run: () => doApply(name),
+  });
+  const askDestroy = (name: string, dev: boolean) => ask({
+    title: dev ? "Dev-Seite entfernen" : "Lokale Kopie entfernen",
+    lead: <>Du bist dabei, <strong>{name}</strong> {dev ? "vollständig zu entfernen" : "auf diesem Mac zu entfernen"}.</>,
+    note: dev
+      ? "Container, Datenbank, Proxy-Route und der Eintrag der Dev-Seite gehen verloren."
+      : "Container, Datenbank und Proxy-Route der lokalen Kopie gehen verloren. Die Backups und die LIVE-Seite bleiben unberührt – „Bauen“ stellt die Kopie jederzeit wieder her.",
+    word: name, button: "Entfernen", run: () => run("destroy", name),
+  });
+
+  // ---- navigation ---------------------------------------------------------------
+
+  const go = (v: View, name: string | null = selected) => { setSelected(name); setView(v); };
+  const selectClient = (n: string) => go("client", n);
+  const selectDev = (n: string) => go("dev", n);
+
+  const openClone = () => {
+    if (!selected) return;
+    setCloneName(`${selected}-dev`);
+    setCloneBackup("");
+    setView("clone");
   };
 
-  const handleDevSelect = (dev: string) => {
-    if (isRunning) return;
-    setSelectedDev(dev);
-    setActiveTab("dev");
+  const nameTaken = (n: string) => clientNames.includes(n) || devSites.includes(n);
+  const nameProblem = (n: string): string | null =>
+    n.length === 0 ? null
+    : !SITE_NAME_RE.test(n) ? "Nur Kleinbuchstaben, Ziffern und Bindestriche (nicht am Anfang/Ende)."
+    : nameTaken(n) ? `„${n}“ ist bereits als Kunde oder Dev-Seite vergeben.`
+    : null;
+
+  const submitClone = async () => {
+    if (!selected || !cloneName || nameProblem(cloneName) || backups.length === 0) return;
+    const name = cloneName, source = selected;
+    const extra = [name, ...(cloneBackup ? ["--backup", cloneBackup] : [])];
+    const r = await run("clone", source, extra, { judgeWith: withOpen(name) });
+    if (r?.code === 0) go("dev", name);
   };
 
-  const handleGlobalSelect = () => {
-    if (isRunning) return;
-    setActiveTab("global");
+  const submitNew = async () => {
+    if (!newName || nameProblem(newName)) return;
+    const name = newName;
+    const extra = [name, ...(newPhp !== NEW_PHP[0] ? ["--php", newPhp] : [])];
+    const r = await run("new", null, extra, { judgeWith: withOpen(name) });
+    if (r?.code === 0) { setNewName(""); go("dev", name); }
   };
 
-  const activeCommands =
-    activeTab === "client" ? clientCommands : activeTab === "dev" ? devCommands : globalCommands;
+  const submitInject = () => {
+    if (!selected) return;
+    const extra: string[] = [];
+    if (injFrom.trim()) extra.push("--from", injFrom.trim());
+    if (injSlug.trim()) extra.push("--slug", injSlug.trim());
+    if (injActivate) extra.push("--activate");
+    run("inject", selected, extra);
+  };
 
-  const headerTitle =
-    activeTab === "client"
-      ? `Kunde: ${selectedClient}`
-      : activeTab === "dev"
-      ? `Dev-Seite: ${selectedDev}`
-      : "Globale Aktionen";
+  // ---- small render helpers -----------------------------------------------------
 
-  const headerSubtitle =
-    activeTab === "client"
-      ? `Lokale WordPress-Kopie für ${selectedClient} verwalten`
-      : activeTab === "dev"
-      ? `Lokale Dev-Seite ${selectedDev} verwalten`
-      : "Dev-Seiten, Systemcheck, Proxy und Mail – für das ganze System";
+  const statusBadge = isRunning
+    ? <div className="status-badge running"><span className="spinner" />Befehl läuft</div>
+    : <div className="status-badge idle"><span className="dot" />Bereit</div>;
 
-  // Still determining onboarding state — avoid flashing either UI.
+  const stateBadge = (s?: SiteStatus) =>
+    !s ? <span className="state-badge off">nicht gebaut</span>
+    : s.state === "running" ? <span className="state-badge on">läuft</span>
+    : <span className="state-badge stopped">gestoppt</span>;
+
+  const siteItem = (name: string, dev: boolean, extraClass = "", tip?: string) => {
+    const s = statusOf(name);
+    const active = selected === name && (dev ? view === "dev" : view !== "dev" && view !== "new" && view !== "system" && view !== "orphans");
+    const iconName = dev ? (s ? "science" : "science_line") : (s ? "folder" : "folder_line");
+    return (
+      <li key={`${dev ? "d" : "c"}:${name}`}>
+        <button className={`nav-item ${active ? "active" : ""} ${extraClass}`} onClick={() => (dev ? selectDev(name) : selectClient(name))}
+          title={tip || (s ? (s.state === "running" ? "Lokale Kopie läuft" : "Lokale Kopie gestoppt") : "Noch keine lokale Kopie")}>
+          <span className="client-icon"><Icon name={iconName} /></span>
+          <span className="client-name">{name}</span>
+          {runningTarget === name
+            ? <span className="nav-spinner spinner" title="Befehl läuft" />
+            : s?.state === "running" && (
+              <span className="open-site-inline" role="button" tabIndex={-1} title={`Backend im Browser öffnen (${s.admin_url || s.url})`}
+                onClick={(e) => { e.stopPropagation(); openAdmin(name); }}>
+                <span className="running-dot" /><Icon name="open_in_new" size={14} />
+              </span>
+            )}
+        </button>
+      </li>
+    );
+  };
+
+  // The main local-copy action, by state: open it / start it / build it.
+  const primaryLocal = (name: string, dev: boolean) =>
+    running ? (
+      <ActionButton icon="dashboard" label="Backend öffnen" disabled={false}
+        tip={`Öffnet das WordPress-Backend der ${dev ? "Dev-Seite" : "lokalen Kopie"} im Browser. Login: wpsite / wpsite`}
+        onClick={() => openAdmin(name)} />
+    ) : built ? (
+      <ActionButton icon="play_arrow" label="Starten" cmd={`wpsite start ${name}`} disabled={isRunning} mark={markOf("start")}
+        tip="Startet die gestoppte Seite wieder. Alle Daten sind noch da." onClick={() => doStart(name)} />
+    ) : (
+      <ActionButton icon="construction" label="Lokale Kopie bauen" cmd={`wpsite build ${name}`} disabled={isRunning || backups.length === 0}
+        mark={markOf("build")}
+        tip={backups.length === 0 ? "Es gibt noch kein Backup – erst „Backup erstellen“." : "Baut aus dem neuesten Backup eine lokale Kopie unter .test – ein paar Minuten."}
+        onClick={() => doBuild(name)} />
+    );
+
+  // ---- page heads ----------------------------------------------------------------
+
+  const headerTitle: Record<View, string> = {
+    client: "", dev: "",
+    clone: `Als Dev-Seite klonen`,
+    redirects: `Weiterleitungen`,
+    new: "Neue Dev-Seite",
+    system: "System & Dienste",
+    orphans: "Verwaiste Daten",
+  };
+  const headerSubtitle: Record<View, string> = {
+    client: "", dev: "",
+    clone: `Aus einem Backup von ${selected} eine eigene Spielwiese bauen – ohne Verbindung zum Live-Server`,
+    redirects: `.htaccess-Weiterleitungen auf dem LIVE-Server von ${selected}`,
+    new: "Ein frisches, leeres WordPress zum Ausprobieren",
+    system: "Alle lokalen Seiten auf einen Blick, dazu Mail, Proxy und Systemcheck",
+    orphans: "Lokale Daten von Kunden, die es in mandos nicht mehr gibt",
+  };
+
+  // ---- onboarding ------------------------------------------------------------------
+
   if (needsSetup === null) {
-    return (
-      <div className="app-loading">
-        <span className="spinner" />
-      </div>
-    );
+    return <div className="app-loading"><div className="drag-strip" data-tauri-drag-region /><span className="spinner" /></div>;
+  }
+  if (needsSetup) {
+    return <SetupScreen logs={logs} isRunning={isRunning} onRunSetup={(args) => run("setup", null, args)} />;
   }
 
-  // First run (or a partial/broken config): show the onboarding screen instead of the app.
-  if (needsSetup) {
-    return (
-      <SetupScreen
-        logs={logs}
-        isRunning={isRunning}
-        onRunSetup={(args) => runCommand("setup", null, args)}
-      />
-    );
-  }
+  const showHead = !(view === "client" || view === "dev") || !selected;
+  const backLink = (view === "clone" || view === "redirects") && selected && (
+    <button className="btn-ghost back-btn" onClick={() => setView("client")}><Icon name="arrow_back" size={15} />{selected}</button>
+  );
 
   return (
     <div className="app-container">
-      {/* macOS Sidebar */}
+      {/* No title bar: these strips (and the page header) move the window. */}
+      <div className="drag-strip" data-tauri-drag-region />
+
       <aside className="sidebar">
+        <div className="sidebar-drag" data-tauri-drag-region />
         <div className="sidebar-header">
           <div className="app-brand">
             <img className="brand-logo" src="/wpsite-logo-solo.png" alt="wpsite" />
@@ -525,135 +468,60 @@ function App() {
         </div>
 
         <nav className="sidebar-nav">
-          <div className="nav-section">
+          <div className="nav-section clients-section">
             <div className="section-header">
-              <span>KUNDEN</span>
-              <button
-                onClick={refreshSites}
-                disabled={isRunning}
-                className="refresh-btn"
-                title="Kunden- und Dev-Liste neu laden"
-              >
-                <RefreshCw size={18} strokeWidth={2} />
+              <span>SEITEN</span>
+              <button onClick={refreshSites} className="refresh-btn" title="Kunden und Dev-Seiten neu laden">
+                <Icon name="refresh" size={19} />
               </button>
             </div>
-            <ul className="nav-list">
-              {clients.map((client) => {
-                const adminUrl = runningAdminUrls.get(client);
-                const built = builtSites.has(client);
-                return (
-                  <li key={client}>
-                    <button
-                      className={`nav-item ${activeTab === "client" && selectedClient === client ? "active" : ""}`}
-                      onClick={() => handleClientSelect(client)}
-                      disabled={isRunning && !(activeTab === "client" && selectedClient === client)}
-                    >
-                      <span className={`running-dot ${adminUrl ? "on" : ""}`} title={adminUrl ? "läuft" : undefined} />
-                      <span className="client-icon" title={built ? "gebaut" : undefined}><Folder size={16} strokeWidth={2} fill={built ? "currentColor" : "none"} /></span>
-                      <span className="client-name">{client}</span>
-                      {adminUrl && (
-                        <span
-                          className="open-site-inline"
-                          role="button"
-                          tabIndex={-1}
-                          title={`Admin im Browser öffnen (${adminUrl})`}
-                          onClick={(e) => { e.stopPropagation(); openSite(adminUrl); }}
-                        >
-                          <ExternalLink size={14} strokeWidth={2} />
-                        </span>
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
-              {clients.length === 0 && !error && (
-                <li className="empty-state">Keine Kunden gefunden – ist Google Drive verbunden?</li>
-              )}
-              {orphans.filter((o) => !keptOrphans.includes(o.id)).map((o) => (
-                <li key={o.id} className="orphan-item" title={`Lokale Daten von „${o.name}“ – mandos kennt diesen Kunden nicht mehr. Google Drive bleibt unberührt.`}>
-                  <span className="orphan-name">⚠ {o.name}: Kunde nicht mehr in mandos</span>
-                  <span className="orphan-actions">
-                    <button onClick={() => setKeptOrphans([...keptOrphans, o.id])} disabled={isRunning}>Behalten</button>
-                    <button onClick={() => runCommand("orphans", null, ["--archive", o.id])} disabled={isRunning}>Archivieren</button>
-                    <button
-                      onClick={() => {
-                        if (window.prompt(`Lokale Daten (inkl. Backups) von „${o.name}“ endgültig löschen? Google Drive bleibt unberührt.\nZum Bestätigen den Namen eingeben:`) === o.name) {
-                          runCommand("orphans", null, ["--delete", o.id, "--yes"]);
-                        }
-                      }}
-                      disabled={isRunning}
-                    >Löschen</button>
-                  </span>
-                </li>
-              ))}
-              {error && (
-                <li className="error-state" title={error}>Konfiguration konnte nicht geladen werden</li>
-              )}
-            </ul>
+            <div className="client-well">
+              <div className="client-well-scroll">
+                <div className="group-heading">Kunden</div>
+                <ul className="nav-list">
+                  {clients.map((c) => siteItem(c.name, false, c.registered ? "" : "unregistered",
+                    c.registered ? undefined : "In mandos, aber noch nicht in wpsite – „Server testen“ nimmt ihn auf"))}
+                  {clients.length === 0 && !error && <li className="empty-state">Keine Kunden – ist Google Drive verbunden?</li>}
+                  {error && <li className="error-state" title={error}>Kundenliste konnte nicht geladen werden</li>}
+                </ul>
+                <div className="group-heading">Dev-Seiten</div>
+                <ul className="nav-list">
+                  {devSites.map((d) => siteItem(d, true))}
+                  {devSites.length === 0 && <li className="empty-state">Noch keine – klone einen Kunden oder leg eine neue an.</li>}
+                </ul>
+              </div>
+            </div>
           </div>
 
-          <div className="nav-section">
-            <div className="section-header">DEV-SEITEN</div>
-            <ul className="nav-list">
-              {devSites.map((dev) => {
-                const adminUrl = runningAdminUrls.get(dev);
-                const built = builtSites.has(dev);
-                return (
-                  <li key={dev}>
-                    <button
-                      className={`nav-item ${activeTab === "dev" && selectedDev === dev ? "active" : ""}`}
-                      onClick={() => handleDevSelect(dev)}
-                      disabled={isRunning && !(activeTab === "dev" && selectedDev === dev)}
-                    >
-                      <span className={`running-dot ${adminUrl ? "on" : ""}`} title={adminUrl ? "läuft" : undefined} />
-                      <span className="client-icon" title={built ? "gebaut" : undefined}><FlaskConical size={16} strokeWidth={2} fill={built ? "currentColor" : "none"} /></span>
-                      <span className="client-name">{dev}</span>
-                      {adminUrl && (
-                        <span
-                          className="open-site-inline"
-                          role="button"
-                          tabIndex={-1}
-                          title={`Admin im Browser öffnen (${adminUrl})`}
-                          onClick={(e) => { e.stopPropagation(); openSite(adminUrl); }}
-                        >
-                          <ExternalLink size={14} strokeWidth={2} />
-                        </span>
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
-              {devSites.length === 0 && (
-                <li className="empty-state">Noch keine Dev-Seiten – klone einen Kunden oder lege eine neue an.</li>
-              )}
-            </ul>
-          </div>
-
-          <div className="nav-section">
+          <div className="nav-section system-section">
             <div className="section-header">SYSTEM</div>
             <ul className="nav-list">
               <li>
-                <button
-                  className={`nav-item ${activeTab === "global" ? "active" : ""}`}
-                  onClick={handleGlobalSelect}
-                  disabled={isRunning}
-                >
-                  <span className="client-icon"><Settings size={16} strokeWidth={2} /></span>
-                  <span>Globale Aktionen</span>
+                <button className={`nav-item ${view === "new" ? "active" : ""}`} onClick={() => go("new", null)}>
+                  <span className="client-icon"><Icon name="add" /></span><span>Neue Dev-Seite</span>
                 </button>
               </li>
+              <li>
+                <button className={`nav-item ${view === "system" ? "active" : ""}`} onClick={() => go("system", null)}>
+                  <span className="client-icon"><Icon name="monitor_heart" /></span><span>System &amp; Dienste</span>
+                </button>
+              </li>
+              {visibleOrphans.length > 0 && (
+                <li>
+                  <button className={`nav-item ${view === "orphans" ? "active" : ""}`} onClick={() => go("orphans", null)}>
+                    <span className="client-icon"><Icon name="warning" /></span>
+                    <span className="client-name">Verwaiste Daten</span>
+                    <span className="nav-count">{visibleOrphans.length}</span>
+                  </button>
+                </li>
+              )}
             </ul>
           </div>
         </nav>
       </aside>
 
-      {/* macOS Main Detail Panel */}
       <main className="main-content">
-        <header className="content-header">
-          <div className="header-info">
-            <h2 className="current-title">{headerTitle}</h2>
-            <p className="current-subtitle">{headerSubtitle}</p>
-          </div>
+        <section className="actions-section">
           {update && (
             <div className="update-banner">
               <span>Update {update.version} verfügbar (du hast {update.current})</span>
@@ -662,299 +530,488 @@ function App() {
               </button>
             </div>
           )}
-          <div className="status-indicator">
-            {isRunning ? (
-              <div className="status-badge running">
-                <span className="spinner"></span>
-                Befehl läuft
-              </div>
-            ) : (
-              <div className="status-badge idle">
-                <span className="dot"></span>
-                Bereit
-              </div>
-            )}
-          </div>
-        </header>
 
-        {/* Command Action Buttons */}
-        <section className="actions-section">
-          {confirmOp ? (
-            <div className="confirm-overlay">
-              <div className="confirm-card">
-                <h3>⚠️ Kritische Aktion</h3>
-                <p>
-                  Du bist dabei, den unwiderruflichen Befehl <strong>wpsite {confirmOp.cmd}</strong> für <strong>{currentTarget}</strong> auszuführen.
-                </p>
-                <p className="confirm-desc">
-                  {confirmOp.description}
-                </p>
-                <div className="confirm-form">
-                  <label htmlFor="confirm-input">
-                    Zum Bestätigen bitte <strong>{currentTarget}</strong> eingeben:
-                  </label>
-                  <input
-                    id="confirm-input"
-                    type="text"
-                    value={confirmInput}
-                    onChange={(e) => setConfirmInput(e.target.value)}
-                    placeholder={currentTarget || ""}
-                    autoFocus
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  <div className="confirm-buttons">
-                    <button className="btn-cancel" onClick={() => setConfirmOp(null)}>
-                      Abbrechen
-                    </button>
-                    <button
-                      className="btn-danger"
-                      onClick={handleConfirmDestructive}
-                      disabled={confirmInput !== currentTarget}
-                    >
-                      Bestätigen und ausführen
-                    </button>
-                  </div>
-                </div>
+          {showHead && (
+            <header className="content-header" data-tauri-drag-region>
+              <div className="header-info" data-tauri-drag-region>
+                {backLink}
+                <h2 className="current-title" data-tauri-drag-region>{headerTitle[view] || "wpsite"}</h2>
+                <p className="current-subtitle" data-tauri-drag-region>{headerSubtitle[view]}</p>
               </div>
-            </div>
-          ) : formOp ? (
-            <div className="confirm-overlay form">
-              <div className="confirm-card">
-                <h3>{formOp.form === "clone" ? "Kunde klonen" : "Neue Dev-Seite"}</h3>
-                <p>
-                  {formOp.form === "clone" ? (
-                    <>Erstellt aus <strong>{selectedClient}</strong> eine neue lokale Dev-Seite.</>
-                  ) : (
-                    <>Erstellt eine frische, leere WordPress-Dev-Seite.</>
-                  )}
-                </p>
-                <div className="confirm-form">
-                  <label htmlFor="form-name">Name der Dev-Seite (Kleinbuchstaben, Ziffern, Bindestriche):</label>
-                  <input
-                    id="form-name"
-                    type="text"
-                    value={formName}
-                    onChange={(e) => setFormName(e.target.value)}
-                    placeholder="z. B. acme-dev"
-                    autoFocus
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  {formName.length > 0 && !nameValid && (
-                    <span className="form-hint error">Nur Kleinbuchstaben, Ziffern und Bindestriche (nicht am Anfang/Ende).</span>
-                  )}
-                  {formName.length > 0 && nameValid && nameTaken && (
-                    <span className="form-hint error">„{formName}“ ist bereits als Kunde oder Dev-Seite vergeben.</span>
-                  )}
-                  {formOp.form === "clone" && (
-                    <>
-                      <label htmlFor="form-backup">Backup-Quelle:</label>
-                      <select
-                        id="form-backup"
-                        className="form-select"
-                        value={formBackup}
-                        onChange={(e) => setFormBackup(e.target.value)}
-                      >
-                        <option value="">Frisches Backup vom Server holen (Standard)</option>
-                        {formBackups.map((b) => (
-                          <option key={b} value={b}>{b}</option>
-                        ))}
-                      </select>
-                      {formBackup === "" ? (
-                        <label className="checkbox-row">
-                          <input
-                            type="checkbox"
-                            checked={formLight}
-                            onChange={(e) => setFormLight(e.target.checked)}
-                          />
-                          <span>Leichte Kopie – Platzhalter statt echter Medien (schneller, kleiner)</span>
-                        </label>
-                      ) : (
-                        <span className="form-hint">Klont von diesem vorhandenen Backup – funktioniert auch offline; die Medien-Variante ist durch das Backup vorgegeben.</span>
+              <div className="status-indicator">{statusBadge}</div>
+            </header>
+          )}
+
+          {/* ---- Client page ---- */}
+          {view === "client" && selected && (
+            <div className="detail">
+              <div className="hero" data-tauri-drag-region>
+                <div className="hero-top" data-tauri-drag-region>
+                  <div className="hero-id" data-tauri-drag-region>
+                    <h2 className="hero-name" data-tauri-drag-region>
+                      {selected}
+                      {stateBadge(st)}
+                      {unregistered && <span className="state-badge new">noch nicht in wpsite</span>}
+                    </h2>
+                    <div className="hero-meta">
+                      {info?.domain && (
+                        <button className="hero-link" title={`https://${info.domain}`} onClick={() => open(`https://${info.domain}`)}>
+                          {info.domain}<Icon name="open_in_new" size={13} />
+                        </button>
                       )}
-                    </>
-                  )}
-                  <div className="confirm-buttons">
-                    <button className="btn-cancel" onClick={() => setFormOp(null)}>
-                      Abbrechen
-                    </button>
-                    <button
-                      className="btn-primary"
-                      onClick={handleFormSubmit}
-                      disabled={!formReady}
-                    >
-                      {formOp.form === "clone" ? "Klonen" : "Anlegen"}
-                    </button>
+                      {st?.url && running && (
+                        <button className="hero-link" title={st.url} onClick={() => open(st.url)}>
+                          {st.url.replace(/^https?:\/\//, "")}<Icon name="open_in_new" size={13} />
+                        </button>
+                      )}
+                      {backups[0] && <span>Letztes Backup {backupLabel(backups[0])}</span>}
+                    </div>
+                  </div>
+                  <div className="hero-side">
+                    {statusBadge}
+                    <MoreMenu
+                      disabled={isRunning}
+                      items={[
+                        ...(running ? [{ label: "Datenbank öffnen", icon: "database", onClick: () => doDb(selected) } as MenuItem] : []),
+                        { label: "Als Dev-Seite klonen …", icon: "file_copy", onClick: openClone },
+                        { label: "Weiterleitungen …", icon: "alt_route", onClick: () => setView("redirects") },
+                        { label: "Screenshot-Vergleich öffnen", icon: "compare", separatorBefore: true, onClick: () => doReview(selected) },
+                        { label: "Wartungsbericht öffnen", icon: "description", onClick: () => doReport(selected) },
+                        ...(built ? [{ label: "Lokale Kopie entfernen …", icon: "delete", danger: true, separatorBefore: true, onClick: () => askDestroy(selected, false) } as MenuItem] : []),
+                      ]}
+                    />
+                  </div>
+                </div>
+                <div className="hero-actions">
+                  {primaryLocal(selected, false)}
+                  <ActionButton icon="cloud_upload" label="Backup erstellen" cmd={`wpsite backup ${selected}`} disabled={isRunning} mark={markOf("backup")}
+                    tip="Lädt Datenbank und Dateien vom LIVE-Server und legt sie auf diesem Mac und in Google Drive ab. Am LIVE-Server ändert sich nichts."
+                    onClick={() => doBackup(selected)} />
+                  <ActionButton icon="fact_check" label="Server testen" cmd={`wpsite test ${selected}`} disabled={isRunning} mark={markOf("test")}
+                    tip="Prüft nur lesend, ob der LIVE-Server bereit ist: SSH, Programme, Pfade und ob WordPress startet."
+                    onClick={() => doTest(selected)} />
+                </div>
+              </div>
+
+              {unregistered && (
+                <div className="detail-card warn-card">
+                  <div className="detail-card-title">Noch nicht in wpsite</div>
+                  <p className="card-lead">
+                    mandos hat einen Zugang für <b>{selected}</b>, wpsite kennt den Kunden aber noch nicht. Ein erfolgreicher
+                    „Server testen“ (oder das erste Backup) nimmt ihn auf – danach stehen alle Aktionen zur Verfügung.
+                  </p>
+                  <div className="detail-actions">
+                    <button className="btn-primary with-icon" onClick={() => doTest(selected)} disabled={isRunning}><Icon name="fact_check" size={17} />Server testen</button>
+                  </div>
+                </div>
+              )}
+
+              {/* Quarterly maintenance, as the three steps it is. */}
+              <div className="detail-card">
+                <div className="detail-card-title">Wartung</div>
+                <ol className="steps">
+                  {/* Phase 1: a fresh backup, and the local copy built from it. */}
+                  <li className="step">
+                    <span className="step-no">1</span>
+                    <div className="step-body">
+                      <div className="step-title">Vorbereiten</div>
+                      <p className="step-text">
+                        <span className="step-line"><b>Backup:</b> {backups[0] ? backupLabel(backups[0]) : "noch keins auf diesem Mac"}</span>
+                        <span className="step-line"><b>Lokale Kopie:</b>{" "}
+                          {replica === "none" && (backups[0] ? "noch nicht gebaut" : "braucht erst ein Backup")}
+                          {replica === "current" && "auf dem Stand des neuesten Backups"}
+                          {replica === "stale" && <>veraltet – gebaut aus dem Backup {backupLabel(builtFrom)}. Neu bauen, damit die Probe den aktuellen LIVE-Stand testet.</>}
+                          {replica === "unknown" && "unbekannt, aus welchem Backup sie stammt (vor dieser Version gebaut) – am besten neu bauen"}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="step-actions">
+                      <ActionButton variant={backups[0] ? "ghost" : "solid"} icon="cloud_upload" label="Backup erstellen" cmd={`wpsite backup ${selected}`}
+                        disabled={isRunning} mark={markOf("backup")} tip="Frischer Stand vom LIVE-Server – die Grundlage für Kopie und Probe. Am LIVE-Server ändert sich nichts."
+                        onClick={() => doBackup(selected)} />
+                      <ActionButton variant={replica === "current" ? "ghost" : "solid"} icon={built ? "restart_alt" : "construction"}
+                        label={built ? "Neu bauen" : "Kopie bauen"} cmd={`wpsite build ${selected}`}
+                        disabled={isRunning || backups.length === 0} mark={markOf("build")}
+                        tip={backups.length === 0 ? "Es gibt noch kein Backup – erst „Backup erstellen“."
+                          : built ? "Ersetzt die lokale Kopie durch das neueste Backup. Lokale Änderungen gehen dabei verloren."
+                          : "Baut aus dem neuesten Backup eine lokale Kopie unter .test – ein paar Minuten."}
+                        onClick={() => doBuild(selected)} />
+                    </div>
+                  </li>
+                  {/* Phase 2: the rehearsal on the local copy + the visual comparison. */}
+                  <li className="step">
+                    <span className="step-no">2</span>
+                    <div className="step-body">
+                      <div className="step-title">Update lokal proben</div>
+                      <p className="step-text">
+                        {!built ? "Braucht eine lokale Kopie – erst Schritt 1."
+                          : !running ? "Die lokale Kopie ist gestoppt – erst starten."
+                          : replica === "stale" ? "Die lokale Kopie ist veraltet – besser erst neu bauen (Schritt 1)."
+                          : "Core, Plugins und Themes auf der lokalen Kopie aktualisieren, dann den Screenshot-Vergleich vorher/nachher ansehen."}
+                      </p>
+                    </div>
+                    <div className="step-actions">
+                      {built && !running && (
+                        <ActionButton variant="ghost" icon="play_arrow" label="Starten" cmd={`wpsite start ${selected}`} disabled={isRunning} mark={markOf("start")}
+                          tip="Startet die gestoppte lokale Kopie." onClick={() => doStart(selected)} />
+                      )}
+                      <ActionButton variant="solid" icon="upgrade" label="Update proben" cmd={`wpsite upgrade ${selected}`}
+                        disabled={isRunning || !running} mark={markOf("upgrade")}
+                        tip={running ? "Probt das Update auf der lokalen Kopie. Am LIVE-Server ändert sich nichts." : "Nur mit laufender lokaler Kopie."}
+                        onClick={() => doUpgrade(selected)} />
+                      <ActionButton variant="ghost" icon="compare" label="Vergleich ansehen" cmd={`wpsite review ${selected}`} disabled={isRunning}
+                        tip="Öffnet den Screenshot-Vergleich der letzten Probe im Browser." onClick={() => doReview(selected)} />
+                    </div>
+                  </li>
+                  {/* Phase 3: is LIVE ready (read-only), then the real thing. */}
+                  <li className="step">
+                    <span className="step-no live">3</span>
+                    <div className="step-body">
+                      <div className="step-title">Update LIVE</div>
+                      <p className="step-text">Erst wenn der Vergleich gut aussieht. „LIVE prüfen“ ist nur lesend und jederzeit sicher; „Update LIVE“ fragt vorher nach.</p>
+                    </div>
+                    <div className="step-actions">
+                      <ActionButton variant="ghost" icon="fact_check" label="LIVE prüfen" cmd={`wpsite apply ${selected} --check`}
+                        disabled={isRunning} mark={markOf("apply-check")}
+                        tip="Prüft nur lesend, ob der LIVE-Server bereit für das Update ist (Platz, Schreibrechte, Downloads, Seite gesund) und zeigt, was aktualisiert würde."
+                        onClick={() => doApplyCheck(selected)} />
+                      <ActionButton variant="danger" icon="rocket_launch" label="Update LIVE …" cmd={`wpsite apply ${selected}`}
+                        disabled={isRunning} mark={markOf("apply")}
+                        tip="Führt das geprobte Update auf dem LIVE-Server aus – mit Sicherung, Wartungsmodus und Abschluss-Check. Fragt vorher nach."
+                        onClick={() => askApply(selected)} />
+                    </div>
+                  </li>
+                </ol>
+              </div>
+
+              <div className="card-row">
+                <div className="detail-card">
+                  <div className="detail-card-title">Lokale Kopie</div>
+                  <div className="facts-wrap">
+                    <div className="fact-list">
+                      <Fact label="Zustand" value={!built ? "nicht gebaut" : running ? "läuft" : "gestoppt"} copy={false} mono={false} />
+                      <Fact label="Adresse" value={st?.url} empty="—" open={running && st ? () => open(st.url) : undefined} />
+                      <Fact label="Gebaut aus Backup" value={built ? (builtFrom ? backupLabel(builtFrom) : "unbekannt") : ""} copy={false} mono={false} />
+                      <Fact label="Backend-Login" value={built ? "wpsite / wpsite" : ""} copy={false} />
+                      <Fact label="Backups" value={backups.length ? `${backups.length} auf diesem Mac` : ""} empty="keine" copy={false} mono={false} />
+                    </div>
+                  </div>
+                  <div className="detail-actions wrap">
+                    {built && (
+                      <ActionButton variant="ghost" icon="restart_alt" label="Neu bauen" cmd={`wpsite build ${selected}`} disabled={isRunning || backups.length === 0}
+                        mark={markOf("build")} tip="Ersetzt die lokale Kopie durch das neueste Backup. Lokale Änderungen gehen dabei verloren."
+                        onClick={() => doBuild(selected)} />
+                    )}
+                    {running && (
+                      <ActionButton variant="ghost" icon="stop" label="Stoppen" cmd={`wpsite stop ${selected}`} disabled={isRunning} mark={markOf("stop")}
+                        tip="Hält die lokale Kopie an. Alle Daten bleiben erhalten." onClick={() => doStop(selected)} />
+                    )}
+                    {running && (
+                      <ActionButton variant="ghost" icon="database" label="Datenbank" cmd={`wpsite db ${selected}`} disabled={isRunning} mark={markOf("db")}
+                        tip="Öffnet die Datenbank im Browser (Adminer, bereits angemeldet)." onClick={() => doDb(selected)} />
+                    )}
+                    {!built && primaryLocal(selected, false)}
+                  </div>
+                </div>
+
+                <div className="detail-card">
+                  <div className="detail-card-title">LIVE-Server</div>
+                  <div className="facts-wrap">
+                    <div className="fact-list">
+                      <Fact label="Domain" value={info?.domain} open={info?.domain ? () => open(`https://${info.domain}`) : undefined} />
+                      <Fact label="SSH-Ziel" value={info?.ssh} empty="kein Zugang in mandos" />
+                    </div>
+                  </div>
+                  <div className="detail-actions wrap">
+                    <ActionButton variant="ghost" icon="alt_route" label="Weiterleitungen" disabled={isRunning}
+                      tip="Weiterleitungen in der .htaccess des LIVE-Servers ansehen und ändern." cmd={`wpsite redirect list ${selected}`}
+                      onClick={() => setView("redirects")} />
+                    <ActionButton variant="ghost" icon="file_copy" label="Als Dev-Seite klonen" disabled={isRunning}
+                      tip="Baut aus einem Backup eine eigene Dev-Seite zum Ausprobieren." cmd={`wpsite clone ${selected} <name>`}
+                      onClick={openClone} />
                   </div>
                 </div>
               </div>
             </div>
-          ) : redirectClient ? (
-            <div className="confirm-overlay form redirect">
-              <div className="confirm-card">
-                <h3>Weiterleitungen – {redirectClient}</h3>
-                <p>
-                  Verwaltet den von wpsite betreuten Block in der <strong>.htaccess auf dem LIVE-Server</strong>.
-                  Vor jeder Änderung wird die .htaccess gesichert; danach wird die Startseite geprüft und bei
-                  einem Fehler automatisch zurückgerollt.
-                </p>
+          )}
 
-                {/* Current redirects */}
-                <div className="redirect-list">
-                  {redirectsLoading ? (
-                    <div className="redirect-empty"><span className="spinner" /> Weiterleitungen werden vom Server gelesen …</div>
-                  ) : redirectsError ? (
-                    <div className="redirect-empty error">{redirectsError}</div>
-                  ) : redirects.length === 0 ? (
-                    <div className="redirect-empty">Noch keine von wpsite verwalteten Weiterleitungen.</div>
-                  ) : (
-                    <table className="redirect-table">
-                      <thead>
-                        <tr><th>Von</th><th>Nach</th><th>Code</th><th></th></tr>
-                      </thead>
+          {/* ---- Dev site page ---- */}
+          {view === "dev" && selected && (
+            <div className="detail">
+              <div className="hero" data-tauri-drag-region>
+                <div className="hero-top" data-tauri-drag-region>
+                  <div className="hero-id" data-tauri-drag-region>
+                    <h2 className="hero-name" data-tauri-drag-region>
+                      {selected}
+                      <span className="state-badge dev">Dev-Seite</span>
+                      {stateBadge(st)}
+                    </h2>
+                    <div className="hero-meta">
+                      {st?.url && (
+                        running
+                          ? <button className="hero-link" title={st.url} onClick={() => open(st.url)}>{st.url.replace(/^https?:\/\//, "")}<Icon name="open_in_new" size={13} /></button>
+                          : <span>{st.url.replace(/^https?:\/\//, "")}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="hero-side">
+                    {statusBadge}
+                    <MoreMenu disabled={isRunning} items={[
+                      { label: "Dev-Seite entfernen …", icon: "delete", danger: true, onClick: () => askDestroy(selected, true) },
+                    ]} />
+                  </div>
+                </div>
+                <div className="hero-actions">
+                  {built ? primaryLocal(selected, true) : (
+                    <span className="hero-note">Diese Dev-Seite hat keinen Container mehr – entferne sie und leg sie neu an.</span>
+                  )}
+                  {running && (
+                    <ActionButton icon="stop" label="Stoppen" cmd={`wpsite stop ${selected}`} disabled={isRunning} mark={markOf("stop")}
+                      tip="Hält die Dev-Seite an. Alle Daten bleiben erhalten." onClick={() => doStop(selected)} />
+                  )}
+                  {running && (
+                    <ActionButton icon="database" label="Datenbank" cmd={`wpsite db ${selected}`} disabled={isRunning} mark={markOf("db")}
+                      tip="Öffnet die Datenbank im Browser (Adminer, bereits angemeldet)." onClick={() => doDb(selected)} />
+                  )}
+                </div>
+              </div>
+
+              <div className="card-row">
+                <div className="detail-card">
+                  <div className="detail-card-title">Dev-Seite</div>
+                  <div className="facts-wrap">
+                    <div className="fact-list">
+                      <Fact label="Zustand" value={!built ? "nicht gebaut" : running ? "läuft" : "gestoppt"} copy={false} mono={false} />
+                      <Fact label="Adresse" value={st?.url} open={running && st ? () => open(st.url) : undefined} />
+                      <Fact label="Backend" value={st?.admin_url} open={st?.admin_url ? () => open(st.admin_url) : undefined} />
+                      <Fact label="Backend-Login" value="wpsite / wpsite" copy={false} />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="detail-card">
+                  <div className="detail-card-title">Plugin live einbinden</div>
+                  <p className="card-lead">Bindet einen Plugin-Ordner von diesem Mac direkt in die Seite ein – jede Änderung ist sofort sichtbar.</p>
+                  <div className="field-grid narrow">
+                    <label className="field-row">
+                      <span className="field-label">Ordner</span>
+                      <input className="field-input" type="text" placeholder="~/git/aule (Standard)" value={injFrom} onChange={(e) => setInjFrom(e.target.value)} {...noAutofix} />
+                      <span className="field-hint">Absoluter Pfad. Leer = ~/git/aule.</span>
+                    </label>
+                    <label className="field-row">
+                      <span className="field-label">Plugin-Name (Slug)</span>
+                      <input className="field-input" type="text" placeholder="aule (Standard)" value={injSlug} onChange={(e) => setInjSlug(e.target.value)} {...noAutofix} />
+                      <span className="field-hint">Ein vorhandenes Plugin gleichen Namens wird als „…-alt“ beiseitegelegt.</span>
+                    </label>
+                  </div>
+                  <label className="checkbox-row">
+                    <input type="checkbox" checked={injActivate} onChange={(e) => setInjActivate(e.target.checked)} />
+                    <span>Plugin danach aktivieren</span>
+                  </label>
+                  <div className="detail-actions">
+                    <ActionButton variant="solid" icon="extension" label="Einbinden" cmd={`wpsite inject ${selected}`} disabled={isRunning || !built} mark={markOf("inject")}
+                      tip={built ? "Startet die Seite mit dem eingebundenen Ordner neu." : "Nur mit gebauter Dev-Seite."} onClick={submitInject} />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ---- Clone (from an on-disk backup only — clone never takes a fresh backup) ---- */}
+          {view === "clone" && selected && (
+            <div className="detail">
+              <div className="detail-card">
+                <div className="detail-card-title">Neue Dev-Seite aus {selected}</div>
+                {backups.length === 0 && info ? (
+                  <>
+                    <p className="card-lead">Für {selected} liegt noch kein Backup auf diesem Mac. Geklont wird immer aus einem vorhandenen Backup.</p>
+                    <div className="detail-actions">
+                      <button className="btn-primary with-icon" onClick={() => doBackup(selected)} disabled={isRunning}><Icon name="cloud_upload" size={17} />Backup erstellen</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="field-grid">
+                      <label className="field-row">
+                        <span className="field-label">Name der Dev-Seite<em className="req">*</em></span>
+                        <input className="field-input" type="text" value={cloneName} placeholder="z. B. acme-dev" onChange={(e) => setCloneName(e.target.value)} autoFocus {...noAutofix} />
+                        {nameProblem(cloneName)
+                          ? <span className="field-hint error">{nameProblem(cloneName)}</span>
+                          : <span className="field-hint">Kleinbuchstaben, Ziffern und Bindestriche – wird zur Adresse der Dev-Seite.</span>}
+                      </label>
+                      <label className="field-row">
+                        <span className="field-label">Backup</span>
+                        <select className="field-input field-select" value={cloneBackup} onChange={(e) => setCloneBackup(e.target.value)} disabled={!info}>
+                          {backups.map((b, i) => <option key={b} value={i === 0 ? "" : b}>{backupLabel(b)}{i === 0 ? " – neuestes" : ""}</option>)}
+                        </select>
+                        <span className="field-hint">Funktioniert auch offline. Echte Medien oder Platzhalter – wie im Backup.</span>
+                      </label>
+                    </div>
+                    <div className="detail-actions">
+                      <button className="btn-primary with-icon" onClick={submitClone} disabled={isRunning || !cloneName || !!nameProblem(cloneName) || !info}>
+                        <Icon name="file_copy" size={17} />Dev-Seite anlegen
+                      </button>
+                      <button className="btn-cancel" onClick={() => setView("client")}>Abbrechen</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {view === "redirects" && selected && <RedirectsView client={selected} isRunning={isRunning} run={(c, t, e) => run(c, t, e, { mark: "redirect" })} />}
+
+          {/* ---- New dev site ---- */}
+          {view === "new" && (
+            <div className="detail">
+              <div className="detail-card">
+                <div className="detail-card-title">Dev-Seite anlegen</div>
+                <div className="field-grid">
+                  <label className="field-row">
+                    <span className="field-label">Name<em className="req">*</em></span>
+                    <input className="field-input" type="text" value={newName} placeholder="z. B. plugin-test" onChange={(e) => setNewName(e.target.value)} autoFocus {...noAutofix}
+                      onKeyDown={(e) => { if (e.key === "Enter") submitNew(); }} />
+                    {nameProblem(newName)
+                      ? <span className="field-hint error">{nameProblem(newName)}</span>
+                      : <span className="field-hint">Kleinbuchstaben, Ziffern und Bindestriche – wird zur Adresse der Seite.</span>}
+                  </label>
+                  <label className="field-row">
+                    <span className="field-label">PHP-Version</span>
+                    <select className="field-input field-select" value={newPhp} onChange={(e) => setNewPhp(e.target.value)}>
+                      {NEW_PHP.map((v, i) => <option key={v} value={v}>PHP {v}{i === 0 ? " (Standard)" : ""}</option>)}
+                    </select>
+                    <span className="field-hint">Immer der neueste Patch dieser Version.</span>
+                  </label>
+                </div>
+                <p className="field-hint">Frisches WordPress ohne Beispielinhalte. Login im Backend: wpsite / wpsite</p>
+                <div className="detail-actions">
+                  <button className="btn-primary with-icon" onClick={submitNew} disabled={isRunning || !newName || !!nameProblem(newName)}>
+                    <Icon name="add" size={17} />Dev-Seite anlegen
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ---- System & services ---- */}
+          {view === "system" && (
+            <div className="detail">
+              <div className="detail-card">
+                <div className="card-head">
+                  <div className="detail-card-title">Lokale Seiten</div>
+                  <button className="btn-ghost" onClick={() => run("stop --all", null)} disabled={isRunning || !siteStatuses.some((s) => s.state === "running")}>
+                    <Icon name="stop_circle" size={15} />Alle stoppen
+                  </button>
+                </div>
+                {siteStatuses.length === 0 ? (
+                  <div className="table-empty">Noch keine lokale Seite gebaut.</div>
+                ) : (
+                  <div className="table-scroll">
+                    <table className="data-table selectable">
+                      <thead><tr><th>Seite</th><th>Zustand</th><th>Adresse</th><th></th></tr></thead>
                       <tbody>
-                        {redirects.map((r) => (
-                          <tr key={`${r.source}|${r.regex}`}>
-                            <td className="mono">{r.source}{r.regex && <span className="regex-tag">regex</span>}</td>
-                            <td className="mono">{r.target}</td>
-                            <td className="mono">{r.code}</td>
-                            <td>
-                              <button
-                                className="redirect-remove"
-                                title="Diese Weiterleitung entfernen"
-                                disabled={isRunning}
-                                onClick={() => rdRemove(r.source)}
-                              >
-                                <Trash2 size={15} strokeWidth={2} />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {siteStatuses.map((s) => {
+                          const dev = devSites.includes(s.name) && !clientNames.includes(s.name);
+                          return (
+                            <tr key={s.name} onClick={() => (dev ? selectDev(s.name) : selectClient(s.name))}>
+                              <td><span className="cell-site"><Icon name={dev ? "science" : "folder"} size={16} />{s.name}</span></td>
+                              <td>{stateBadge(s)}</td>
+                              <td className="mono muted">{s.url.replace(/^https?:\/\//, "")}</td>
+                              <td className="row-action">
+                                {s.state === "running" && (
+                                  <button className="btn-ghost" onClick={(e) => { e.stopPropagation(); openAdmin(s.name); }}><Icon name="dashboard" size={15} />Backend</button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
-                  )}
-                </div>
+                  </div>
+                )}
+              </div>
 
-                {/* Add a single redirect */}
-                <div className="redirect-add">
-                  <label>Einzelne Weiterleitung hinzufügen:</label>
-                  <div className="redirect-add-row">
-                    <input
-                      type="text"
-                      className="redirect-input"
-                      placeholder="/alter-pfad"
-                      value={rdSource}
-                      onChange={(e) => setRdSource(e.target.value)}
-                      autoCorrect="off"
-                      autoCapitalize="off"
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                    <span className="redirect-arrow">→</span>
-                    <input
-                      type="text"
-                      className="redirect-input"
-                      placeholder="/neuer-pfad oder https://…"
-                      value={rdTarget}
-                      onChange={(e) => setRdTarget(e.target.value)}
-                      autoCorrect="off"
-                      autoCapitalize="off"
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                    <select className="form-select" value={rdCode} onChange={(e) => setRdCode(e.target.value)}>
-                      <option value="301">301</option>
-                      <option value="302">302</option>
-                      <option value="307">307</option>
-                      <option value="308">308</option>
-                    </select>
-                    <button className="btn-primary redirect-add-btn" disabled={!rdAddReady || isRunning} onClick={rdAdd}>
-                      <Plus size={15} strokeWidth={2.5} /> Hinzufügen
-                    </button>
+              <div className="service-grid">
+                <div className="detail-card service">
+                  <div className="service-head"><Icon name="mail" size={22} /><div className="detail-card-title">Mail-Postfach</div></div>
+                  <p className="card-lead">Alle Mails der lokalen Seiten landen hier – nichts geht an echte Empfänger.</p>
+                  <div className="detail-actions wrap">
+                    <button className="btn-primary with-icon" onClick={() => open("http://localhost:8025")}><Icon name="inbox" size={17} />Postfach öffnen</button>
+                    <button className="btn-cancel" onClick={() => run("mail status", null)} disabled={isRunning}>Status</button>
                   </div>
                 </div>
-
-                {/* Bulk: import CSV / migrate from the plugin */}
-                <div className="redirect-bulk">
-                  <label className="checkbox-row">
-                    <input type="checkbox" checked={rdReplace} onChange={(e) => setRdReplace(e.target.checked)} />
-                    <span>Vorhandene wpsite-Weiterleitungen ersetzen (statt zusammenführen)</span>
-                  </label>
-                  <label className="checkbox-row">
-                    <input type="checkbox" checked={rdDeactivate} onChange={(e) => setRdDeactivate(e.target.checked)} />
-                    <span>Redirection-Plugin nach erfolgreichem Schreiben deaktivieren</span>
-                  </label>
-                  <div className="redirect-bulk-buttons">
-                    <button className="btn-primary" disabled={isRunning} onClick={rdImport}>
-                      <Upload size={15} strokeWidth={2} /> CSV importieren
-                    </button>
-                    <button className="btn-primary" disabled={isRunning} onClick={rdMigrate}>
-                      Aus Redirection-Plugin übernehmen
-                    </button>
+                <div className="detail-card service">
+                  <div className="service-head"><Icon name="dns" size={22} /><div className="detail-card-title">Proxy &amp; .test-Adressen</div></div>
+                  <p className="card-lead">Der gemeinsame Proxy, über den alle lokalen Seiten unter .test erreichbar sind.</p>
+                  <div className="detail-actions wrap">
+                    <button className="btn-primary with-icon" onClick={() => run("proxy status", null)} disabled={isRunning}><Icon name="fact_check" size={17} />Proxy prüfen</button>
                   </div>
-                  <span className="form-hint">CSV-Spalten: Quelle,Ziel,Code,Regex – Kopfzeile optional, Code standardmäßig 301.</span>
                 </div>
-
-                <div className="confirm-buttons">
-                  <button className="btn-cancel" onClick={() => setRedirectClient(null)} disabled={isRunning}>
-                    Schließen
-                  </button>
-                  <button className="btn-cancel" onClick={() => refreshRedirects(redirectClient)} disabled={isRunning}>
-                    Neu laden
-                  </button>
+                <div className="detail-card service">
+                  <div className="service-head"><Icon name="monitor_heart" size={22} /><div className="detail-card-title">Systemcheck</div></div>
+                  <p className="card-lead">Prüft Programme, Docker, die Kundenlisten und ob Google Drive erreichbar ist.</p>
+                  <div className="detail-actions wrap">
+                    <button className="btn-primary with-icon" onClick={() => run("doctor", null)} disabled={isRunning}><Icon name="fact_check" size={17} />Systemcheck starten</button>
+                    <button className="btn-cancel" onClick={() => run("prefetch", null)} disabled={isRunning} title="WordPress-Images und WP-CLI für den Offline-Betrieb laden">Offline-Vorrat laden</button>
+                  </div>
                 </div>
               </div>
             </div>
-          ) : (
-            <div className="actions-grid">
-              {activeCommands.map((cmdDesc) => {
-                const available = cmdAvailable(cmdDesc);
-                return (
-                  <button
-                    key={cmdDesc.name}
-                    onClick={() => executeCommand(cmdDesc)}
-                    disabled={isRunning || !available}
-                    title={!available ? unavailableReason(cmdDesc) : undefined}
-                    className={`action-card ${cmdDesc.destructive ? "destructive" : ""}`}
-                  >
-                    <div className="action-card-header">
-                      <span className="action-title">{cmdDesc.name}</span>
-                      <span className="action-cmd">wpsite {cmdDesc.cmd}</span>
-                    </div>
-                    <p className="action-desc">{cmdDesc.description}</p>
-                  </button>
-                );
-              })}
+          )}
+
+          {/* ---- Orphans ---- */}
+          {view === "orphans" && (
+            <div className="detail">
+              {visibleOrphans.length === 0 && <div className="detail-card"><p className="card-lead">Nichts mehr zu tun.</p></div>}
+              {visibleOrphans.map((o) => (
+                <div className="detail-card warn-card" key={o.id}>
+                  <div className="detail-card-title">{o.name}</div>
+                  <p className="card-lead">
+                    Auf diesem Mac liegen noch Daten (Backups, lokale Kopie) von <b>{o.name}</b>, aber mandos kennt diesen Kunden
+                    nicht mehr. Google Drive bleibt in jedem Fall unberührt.
+                  </p>
+                  <div className="detail-actions wrap">
+                    <button className="btn-primary with-icon" onClick={() => run("orphans", null, ["--archive", o.id])} disabled={isRunning}><Icon name="archive" size={17} />Archivieren</button>
+                    <button className="btn-cancel" onClick={() => setKeptOrphans([...keptOrphans, o.id])} disabled={isRunning}>Vorerst behalten</button>
+                    <button className="btn-danger-ghost with-icon" disabled={isRunning} onClick={() => ask({
+                      title: "Lokale Daten löschen",
+                      lead: <>Alle lokalen Daten von <strong>{o.name}</strong> werden endgültig gelöscht – auch die Backups auf diesem Mac.</>,
+                      note: "Google Drive bleibt unberührt.",
+                      word: o.name, button: "Endgültig löschen", run: () => run("orphans", null, ["--delete", o.id, "--yes"]),
+                    })}><Icon name="delete" size={17} />Löschen …</button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </section>
 
-        {/* Dark-themed Monospace Terminal Emulator Panel */}
-        <section className="terminal-section">
-          <div className="terminal-header">
-            <span className="terminal-title">KONSOLENAUSGABE</span>
-            <div className="terminal-actions">
-              <button
-                onClick={() => setLogs("")}
-                className="btn-clear-logs"
-                title="Konsole leeren"
-              >
-                Leeren
-              </button>
+        <ResultBar result={result} running={isRunning} logs={logs} tab={tab} onTab={setTab} onDismiss={() => setResult(null)} onClear={() => setLogs("")} />
+      </main>
+
+      {/* Type-the-name confirmation */}
+      {confirm && (
+        <div className="modal-backdrop" onClick={() => setConfirm(null)}>
+          <div className="confirm-overlay" onClick={(e) => e.stopPropagation()}>
+            <div className="confirm-card">
+              <h3><Icon name="warning" size={20} />{confirm.title}</h3>
+              <p>{confirm.lead}</p>
+              <p className="confirm-desc">{confirm.note}</p>
+              <div className="confirm-form">
+                <label htmlFor="confirm-input">Zum Bestätigen bitte <strong>{confirm.word}</strong> eingeben:</label>
+                <input id="confirm-input" type="text" value={confirmInput} onChange={(e) => setConfirmInput(e.target.value)} placeholder={confirm.word} autoFocus {...noAutofix}
+                  onKeyDown={(e) => { if (e.key === "Enter" && confirmInput === confirm.word) { const c = confirm; setConfirm(null); c.run(); } }} />
+                <div className="confirm-buttons">
+                  <button className="btn-cancel" onClick={() => setConfirm(null)}>Abbrechen</button>
+                  <button className="btn-danger" disabled={confirmInput !== confirm.word} onClick={() => { const c = confirm; setConfirm(null); c.run(); }}>
+                    {confirm.button}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
-          <div className="terminal-body">
-            <pre ref={terminalRef} className="terminal-pre">
-              {logs || "Die Konsole ist leer. Führe oben einen Befehl aus, um die Ausgabe zu sehen …"}
-            </pre>
-          </div>
-        </section>
-      </main>
+        </div>
+      )}
     </div>
   );
 }

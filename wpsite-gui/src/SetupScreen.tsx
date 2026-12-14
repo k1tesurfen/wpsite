@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, FileText, CheckCircle2, XCircle, RotateCw, Lock } from "lucide-react";
+import Icon from "./Icon";
+import { StatusIcon } from "./ResultBar";
 
 // First-run machine onboarding. Collects the three paths `wpsite setup` needs
 // (base_dir + team_config + cloud_base — all required here) and, once the
@@ -142,7 +143,6 @@ function SetupScreen({ logs, isRunning, onRunSetup }: SetupScreenProps) {
   ) => {
     const locked = configured[key] && !override[key];
     const pick = () => (kind === "dir" ? pickDir(setters[key]) : pickFile(setters[key]));
-    const Icon = kind === "dir" ? FolderOpen : FileText;
 
     return (
       <div className="setup-field">
@@ -152,27 +152,32 @@ function SetupScreen({ logs, isRunning, onRunSetup }: SetupScreenProps) {
         </span>
         {locked ? (
           <div className="setup-locked-row">
-            <CheckCircle2 size={15} strokeWidth={2} className="setup-locked-ok" />
+            <span className="setup-locked-ok"><StatusIcon status="ok" size={18} /></span>
             <code className="setup-locked-value">{values[key]}</code>
             <span className="setup-locked-badge">bereits konfiguriert</span>
             <button
               className="setup-change"
               onClick={() => setOverride((o) => ({ ...o, [key]: true }))}
             >
-              <Lock size={13} strokeWidth={2} /> Ändern
+              <Icon name="lock" size={14} />Ändern
             </button>
           </div>
         ) : (
           <>
             <div className="setup-input-row">
               <input
+                className="field-input"
                 type="text"
                 value={values[key]}
                 onChange={(e) => setters[key](e.target.value)}
                 placeholder={placeholder}
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
+                autoComplete="off"
               />
-              <button className="setup-browse" onClick={pick}>
-                <Icon size={15} strokeWidth={2} /> Wählen
+              <button className="btn-cancel with-icon" onClick={pick}>
+                <Icon name="folder_open" size={16} />Wählen …
               </button>
             </div>
             {configured[key] && override[key] && cloudNote && (
@@ -187,8 +192,12 @@ function SetupScreen({ logs, isRunning, onRunSetup }: SetupScreenProps) {
     );
   };
 
+  // Same island chrome as the app: dark window, the light sheet floats in it, no title
+  // bar (the top strip moves the window).
   return (
     <div className="setup-screen">
+      <div className="drag-strip" data-tauri-drag-region />
+      <div className="setup-sheet">
       <div className="setup-card">
         <div className="setup-brand">
           <img className="brand-logo" src="/wpsite-logo-solo.png" alt="wpsite" />
@@ -204,18 +213,14 @@ function SetupScreen({ logs, isRunning, onRunSetup }: SetupScreenProps) {
         <div className="setup-section">
           <div className="setup-section-head">
             <h3>Voraussetzungen</h3>
-            <button className="setup-recheck" onClick={recheck} disabled={checking} title="Erneut prüfen">
-              <RotateCw size={15} strokeWidth={2} /> Prüfen
+            <button className="btn-ghost" onClick={recheck} disabled={checking} title="Erneut prüfen">
+              <Icon name="refresh" size={15} />Erneut prüfen
             </button>
           </div>
           <ul className="prereq-list">
             {prereqs.map((p) => (
               <li key={p.name} className={p.installed ? "ok" : "missing"}>
-                {p.installed ? (
-                  <CheckCircle2 size={16} strokeWidth={2} />
-                ) : (
-                  <XCircle size={16} strokeWidth={2} />
-                )}
+                <StatusIcon status={p.installed ? "ok" : "err"} size={18} />
                 <span className="prereq-name">{p.name}</span>
                 {!p.installed && <span className="prereq-hint">{p.hint}</span>}
               </li>
@@ -271,6 +276,7 @@ function SetupScreen({ logs, isRunning, onRunSetup }: SetupScreenProps) {
         </div>
 
         {logs && <pre className="setup-console">{logs}</pre>}
+      </div>
       </div>
     </div>
   );
