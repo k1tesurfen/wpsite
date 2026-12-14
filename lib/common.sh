@@ -920,6 +920,12 @@ _compose_down() { # project docker_dir
   fi
 }
 
+# Was <container> created from exactly <image> (the reference string, e.g. traefik:v3.7.8)?
+# The shared proxy/Mailpit use pinned tags; a container from an older tag gets replaced.
+_container_on_image() { # container image
+  [ "$(docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null)" = "$2" ]
+}
+
 # Docker's own address pools: every compose project gets a subnet from a small fixed
 # list (Docker Desktop and docker-ce defaults: 172.17–31.x as /16 + 192.168.x as /20,
 # ~30 networks in all). When it is used up, `compose up` dies with "all predefined

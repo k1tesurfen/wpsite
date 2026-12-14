@@ -8,7 +8,8 @@ WPSITE_MAIL_CONTAINER="wpsite_mail"
 # Network alias WITHOUT an underscore: PHPMailer rejects hostnames containing '_'
 # (RFC-invalid), so the replica must reach Mailpit via this hyphenated name.
 WPSITE_MAIL_HOST="wpsite-mail"
-WPSITE_MAIL_IMAGE="axllent/mailpit:latest"
+# Pinned to an exact release (same reason as WPSITE_PROXY_IMAGE). Bump deliberately.
+WPSITE_MAIL_IMAGE="axllent/mailpit:v1.30.4"
 WPSITE_MAIL_UI_PORT="${WPSITE_MAIL_UI_PORT:-8025}"
 
 _mail_running() {
@@ -21,7 +22,10 @@ _mail_ensure() {
   require docker
   docker network inspect "$WPSITE_PROXY_NET" >/dev/null 2>&1 \
     || docker network create "$WPSITE_PROXY_NET" >/dev/null
-  _mail_running && return 0
+  if _mail_running; then
+    _container_on_image "$WPSITE_MAIL_CONTAINER" "$WPSITE_MAIL_IMAGE" && return 0
+    log_info "Updating Mailpit to $WPSITE_MAIL_IMAGE (the inbox starts empty)..."
+  fi
   docker rm -f "$WPSITE_MAIL_CONTAINER" >/dev/null 2>&1 || true
   log_info "Starting Mailpit (traps all replica email) — inbox: http://localhost:$WPSITE_MAIL_UI_PORT"
   docker run -d --name "$WPSITE_MAIL_CONTAINER" --restart unless-stopped \

@@ -9,7 +9,11 @@
 
 WPSITE_PROXY_NET="wpsite_proxy"
 WPSITE_PROXY_CONTAINER="wpsite_proxy"
-WPSITE_PROXY_IMAGE="traefik:v3"
+# Pinned to an exact release (verified with every replica on 2026-12-14) so every
+# colleague's machine runs the same proxy — a floating tag pulled whatever upstream
+# had published that day. Bump deliberately; _proxy_ensure replaces a running proxy
+# on another image.
+WPSITE_PROXY_IMAGE="traefik:v3.7.8"
 WPSITE_PROXY_DIR="${WPSITE_PROXY_DIR:-$HOME/.config/wpsite/proxy}"
 
 _proxy_dynamic_dir() { printf '%s/dynamic' "$WPSITE_PROXY_DIR"; }
@@ -24,8 +28,11 @@ _proxy_ensure() {
   local dyn; dyn="$(_proxy_dynamic_dir)"; mkdir -p "$dyn"
   docker network inspect "$WPSITE_PROXY_NET" >/dev/null 2>&1 \
     || docker network create "$WPSITE_PROXY_NET" >/dev/null
-  _proxy_running && return 0
-  docker rm -f "$WPSITE_PROXY_CONTAINER" >/dev/null 2>&1 || true   # clear a dead leftover
+  if _proxy_running; then
+    _container_on_image "$WPSITE_PROXY_CONTAINER" "$WPSITE_PROXY_IMAGE" && return 0
+    log_info "Updating the reverse proxy to $WPSITE_PROXY_IMAGE..."
+  fi
+  docker rm -f "$WPSITE_PROXY_CONTAINER" >/dev/null 2>&1 || true   # clear a dead/outdated one
   log_info "Starting shared reverse proxy (Traefik) on :80..."
   docker run -d --name "$WPSITE_PROXY_CONTAINER" --restart unless-stopped \
     -p "$(_port_spec 80 80)" \
