@@ -116,7 +116,7 @@ cmd_new() {
   _mail_ensure
 
   log_info "Starting containers..."
-  docker compose -p "$project" up -d
+  _compose_up "$project" "$name"
   _proxy_write_route "$name" "$host"
 
   # TCP readiness gate (see cmd_build for why -h127.0.0.1, not the socket).

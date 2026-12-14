@@ -349,9 +349,9 @@ fn resolve_admin_url(name: &str, base_url: &str) -> String {
 
 #[tauri::command]
 fn get_site_statuses() -> Result<Vec<SiteStatus>, String> {
-    // `wpsite status` lists every site that HAS a container — i.e. is BUILT — one row:
+    // `wpsite status` lists every BUILT site (has a compose file) — one row:
     // "<name> <kind> <state> <url>" (header → stderr). A built-but-stopped site appears
-    // with state != running. We return name + state for ALL of them (built = present),
+    // with state "stopped" (stop removes its containers to free the Docker network). We return name + state for ALL of them (built = present),
     // plus the resolved admin URL for the running (reachable) ones. NO_COLOR=1 keeps the
     // columns plain. Best-effort: on any failure (docker down, no config) → empty set.
     let output = Command::new("/usr/local/bin/wpsite")

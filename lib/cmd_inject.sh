@@ -90,14 +90,16 @@ services:
 EOF
 
   log_info "Injecting $from → plugins/$slug in '$site'..."
-  ( cd "$docker_dir" && docker compose -p "$project" up -d )
+  ( cd "$docker_dir" && _compose_up "$project" "$site" ) || exit 1
   log_ok "Injected. Edits in $from are now live at http://$(target_local_host "$site")"
 
   # `up -d` above RECREATES the container to apply the mount, which wipes the wp-cli
   # phar (docker cp'd into the container layer at build time, not a volume) — so a
   # plain inject used to silently leave the dev site without wp-cli. Reinstall it
   # unconditionally, not just on --activate. Best-effort: the mount is already done,
-  # so a failure here warns rather than failing the inject.
+  # so a failure here warns rather than failing the inject. The sendmail→Mailpit shim
+  # lives in the same layer — without it native mail() fails (php.ini points at it).
+  _install_sendmail_shim "wp_${site}_app"
   if ! _ensure_wp_cli "wp_${site}_app"; then
     log_warn "wp-cli could not be (re)installed in wp_${site}_app — 'docker exec ... wp' will fail."
   fi

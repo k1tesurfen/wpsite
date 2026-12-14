@@ -920,6 +920,45 @@ _compose_down() { # project docker_dir
   fi
 }
 
+# Docker's own address pools: every compose project gets a subnet from a small fixed
+# list (Docker Desktop and docker-ce defaults: 172.17–31.x as /16 + 192.168.x as /20,
+# ~30 networks in all). When it is used up, `compose up` dies with "all predefined
+# address pools have been fully subnetted". `wpsite stop` releases a site's network
+# (cmd_lifecycle.sh), so only running sites count — these helpers explain the error
+# when it happens anyway (wpsite doctor, a failed `up`).
+WPSITE_NET_POOL_APPROX=30
+
+# User-defined bridge networks as "name<TAB>running containers", one per line (Docker's
+# default "bridge" excluded — it doesn't use the pool). Empty when Docker is down.
+_docker_networks() {
+  local ids
+  ids="$(docker network ls -q --filter driver=bridge 2>/dev/null || true)"
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086  # word-splitting the id list is intended
+  docker network inspect $ids --format '{{.Name}}{{"\t"}}{{len .Containers}}' 2>/dev/null \
+    | grep -v "^bridge$(printf '\t')" || true
+}
+
+# After a failed `compose up`: if the pool is (nearly) used up, say so and how to fix it.
+_network_pool_hint() {
+  local nets n idle
+  nets="$(_docker_networks)"
+  n="$(printf '%s\n' "$nets" | grep -c . || true)"
+  [ "${n:-0}" -ge $((WPSITE_NET_POOL_APPROX - 5)) ] || return 0
+  idle="$(printf '%s\n' "$nets" | grep -cE "^wpsite_.+_default$(printf '\t')0$" || true)"
+  log_warn "Docker has $n networks; its address pools hold about $WPSITE_NET_POOL_APPROX. That is the likely cause."
+  [ "${idle:-0}" -gt 0 ] && log_warn "  $idle belong to sites that aren't running. Release them: wpsite stop --all"
+  log_warn "  Details: wpsite doctor"
+  return 0
+}
+
+# `docker compose up -d` for a site; on failure explain a full address pool and die.
+_compose_up() { # project site
+  docker compose -p "$1" up -d && return 0
+  _network_pool_hint
+  die "Could not start the containers for '$2' (see above)."
+}
+
 ssh_close_mux() {
   [ -d "$WPSITE_SSH_CONTROL_DIR" ] || return 0
   local sock

@@ -22,7 +22,7 @@ interface ClientEntry {
 
 interface SiteStatus {
   name: string;
-  state: string;     // docker container state: running | exited | …
+  state: string;     // running | stopped (no container) | exited | … — from `wpsite status`
   url: string;       // http://<host>
   admin_url: string; // set only for running (reachable) sites
 }

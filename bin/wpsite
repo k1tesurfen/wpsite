@@ -92,8 +92,9 @@ Commands:
                       (pulls the series' newest patch, keeps data + WP core). A client
                       replica returns to production's PHP on its next 'build'
   start   <site>      Start a stopped replica or dev site (keeps data)
-  stop    <site>      Stop a running replica or dev site (keeps data, restartable)
-          --all       …stop all running replicas + dev sites
+  stop    <site>      Stop a replica or dev site (keeps data, restartable; frees its
+                      Docker network — only running sites hold one)
+          --all       …stop all replicas + dev sites
   upgrade <client>    Update core/plugins/themes on the replica + write a report (with visual review)
           --noreview      …skip taking screenshots & opening comparison page
   review  <client>    Re-open the latest upgrade comparison page in the browser

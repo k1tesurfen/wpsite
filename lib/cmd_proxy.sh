@@ -95,7 +95,10 @@ _proxy_status() {
   while IFS= read -r c; do
     [ -n "$c" ] || continue
     state="$(docker inspect -f '{{.State.Status}}' "wp_${c}_app" 2>/dev/null || true)"
-    [ -n "$state" ] || continue
+    if [ -z "$state" ]; then   # `wpsite stop` removes containers — built = compose file
+      [ -f "$(target_docker_dir "$c" 2>/dev/null || true)/docker-compose.yml" ] || continue
+      state="stopped"
+    fi
     host="$(client_local_host "$c")"
     printf '  %-16s %-10s http://%s\n' "$c" "$state" "$host"
   done < <(config_clients)

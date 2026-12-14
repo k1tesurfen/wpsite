@@ -61,11 +61,30 @@ EOF
   [[ "$output" != *$'\033['* ]]               # no escape sequences at all
 }
 
-@test "status: none running -> friendly message" {
+@test "status: nothing built -> friendly message" {
   docker() { echo ""; }                         # inspect returns nothing for all
   run cmd_status
   [ "$status" -eq 0 ]
-  [[ "$output" == *"No sites are currently running"* ]]
+  [[ "$output" == *"No sites are built yet"* ]]
+}
+
+# `wpsite stop` removes the containers (releasing the network) — a stopped site is
+# recognised by its compose file and must stay in the list (the GUI reads it).
+@test "status: built but stopped (no container, compose file) -> listed as stopped" {
+  _C_GRN='' _C_RED='' _C_YEL='' _C_RESET=''
+  docker() { case "$*" in *wp_acme_app*) echo running ;; *) echo "" ;; esac; }
+  mkdir -p "$(target_docker_dir baker)"; : > "$(target_docker_dir baker)/docker-compose.yml"
+  run cmd_status
+  [ "$status" -eq 0 ]
+  grep -qE '^acme +client +running ' <<<"$output"
+  grep -qE '^baker +client +stopped ' <<<"$output"
+}
+
+@test "status: neither container nor compose file -> not listed" {
+  docker() { echo ""; }
+  mkdir -p "$(target_docker_dir baker)"           # dir without compose file (half-destroyed)
+  run cmd_status
+  [[ "$output" != *baker* ]]
 }
 
 @test "status: SITE column widens to the longest name (columns stay aligned)" {

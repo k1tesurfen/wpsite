@@ -1033,7 +1033,7 @@ _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
   _content_snapshot wp-content > .wpsite-content-before
 
   log_info "Starting containers..."
-  docker compose -p "$project" up -d
+  _compose_up "$project" "$target"
 
   # Complete the mail trap: route native PHP mail() (not just wp_mail) to Mailpit.
   _install_sendmail_shim "$app_c"

@@ -27,6 +27,8 @@ EOF
 
   # Stub requirements/commands
   require()          { :; }
+  _proxy_ensure()    { echo "proxy_ensure" >> "$CALLS"; }   # shared infra (cmd_proxy/cmd_mail)
+  _mail_ensure()     { echo "mail_ensure" >> "$CALLS"; }
 
   CALLS="$BATS_TEST_TMPDIR/calls"
   : > "$CALLS"
@@ -62,7 +64,8 @@ EOF
   
   run cmd_stop acme
   [ "$status" -eq 0 ]
-  grep -q "compose -p wpsite_acme stop" "$CALLS"
+  grep -q "compose -p wpsite_acme down --remove-orphans" "$CALLS"
+  ! grep -q -- "-v" "$CALLS"                 # the DB volume survives
   [[ "$output" == *"Stopping 'acme' replica"* ]]
 }
 
@@ -77,8 +80,8 @@ EOF
   
   run cmd_stop --all
   [ "$status" -eq 0 ]
-  grep -q "compose -p wpsite_acme stop" "$CALLS"
-  ! grep -q "compose -p wpsite_baker stop" "$CALLS"
+  grep -q "compose -p wpsite_acme down --remove-orphans" "$CALLS"
+  ! grep -q "compose -p wpsite_baker" "$CALLS"
   [[ "$output" == *"Stopping 'acme'"* ]]
   [[ "$output" == *"Stopped all built sites"* ]]
 }
@@ -144,4 +147,97 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"wp-cli could not be (re)installed"* ]]
   [[ "$output" == *"Started"* ]]
+}
+
+# stop releases the network (compose down); start recreates the containers, so the
+# shared infra must be up first and the container-layer extras must come back.
+
+@test "start: brings up proxy + Mailpit before the replica" {
+  local d; d="$(client_docker_dir acme)"
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  run cmd_start acme
+  [ "$status" -eq 0 ]
+  [ "$(grep -n proxy_ensure "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'compose -p wpsite_acme up' "$CALLS" | cut -d: -f1)" ]
+  grep -q mail_ensure "$CALLS"
+}
+
+@test "start: reinstalls the sendmail->Mailpit shim (lost with the recreated container)" {
+  local d; d="$(client_docker_dir acme)"
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  docker() {
+    case "$1" in
+      compose) shift; echo "compose $*" >> "$CALLS" ;;
+      exec) echo "exec $*" >> "$CALLS"; case "$*" in *"-x /usr/local/bin/wp"*) return 0 ;; esac ;;
+    esac
+    return 0
+  }
+  run cmd_start acme
+  [ "$status" -eq 0 ]
+  grep -q "exec -i wp_acme_app .*wpsite-sendmail" "$CALLS"
+}
+
+@test "stop: detaches Adminer from the site network so down can remove it" {
+  local d; d="$(client_docker_dir acme)"
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  WPSITE_ADMINER_CONTAINER=wpsite_adminer
+  docker() { echo "$*" >> "$CALLS"; return 0; }
+  run cmd_stop acme
+  [ "$status" -eq 0 ]
+  [ "$(grep -n 'network disconnect -f wpsite_acme_default wpsite_adminer' "$CALLS" | cut -d: -f1)" = 1 ]
+  grep -q "compose -p wpsite_acme down" "$CALLS"
+}
+
+@test "stop: a failing compose down is reported, not swallowed" {
+  local d; d="$(client_docker_dir acme)"
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  docker() { [ "$1" = compose ] && return 1; return 0; }
+  run cmd_stop acme
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Could not stop 'acme'"* ]]
+}
+
+@test "stop --all: one failing site -> the others still stop, overall failure" {
+  local a b; a="$(client_docker_dir acme)"; b="$(client_docker_dir baker)"
+  mkdir -p "$a" "$b"; touch "$a/docker-compose.yml" "$b/docker-compose.yml"
+  docker() { [ "$1" = compose ] || return 0; echo "compose $*" >> "$CALLS"; case "$*" in *wpsite_acme*) return 1 ;; esac; return 0; }
+  run cmd_stop --all
+  [ "$status" -ne 0 ]
+  grep -q "wpsite_baker down" "$CALLS"
+  [[ "$output" == *"Stopped 'baker'"* ]]
+}
+
+# A failed `up` (e.g. Docker's address pools used up) explains itself.
+@test "start: a failing up dies with the network-pool hint when the pool is nearly full" {
+  local d; d="$(client_docker_dir acme)"
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  docker() {
+    case "$1 ${2:-}" in
+      "compose "*) return 1 ;;
+      "network ls") echo ids ;;
+      "network inspect") for i in $(seq 1 28); do printf 'wpsite_s%s_default\t0\n' "$i"; done; printf 'bridge\t0\n' ;;
+    esac
+    return 0
+  }
+  run cmd_start acme
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Docker has 28 networks"* ]]
+  [[ "$output" == *"28 belong to sites that aren't running"* ]]
+  [[ "$output" == *"wpsite stop --all"* ]]
+  [[ "$output" == *"Could not start the containers for 'acme'"* ]]
+}
+
+@test "start: a failing up with plenty of networks left -> no pool hint" {
+  local d; d="$(client_docker_dir acme)"
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  docker() {
+    case "$1 ${2:-}" in
+      "compose "*) return 1 ;; "network ls") echo ids ;;
+      "network inspect") printf 'wpsite_proxy\t3\n' ;;
+    esac
+    return 0
+  }
+  run cmd_start acme
+  [ "$status" -ne 0 ]
+  [[ "$output" != *"address pools"* ]]
+  [[ "$output" == *"Could not start the containers"* ]]
 }

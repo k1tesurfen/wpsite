@@ -57,6 +57,7 @@ cmd_doctor() {
       fail=1
     fi
   fi
+  if have docker && docker info >/dev/null 2>&1; then _doctor_networks; fi
 
   # --- Role -----------------------------------------------------------------
   # mandos is the keyholder (production access + the Drive root). A dev box
@@ -150,4 +151,28 @@ cmd_doctor() {
   else
     die "Some dependencies are missing (see above)."
   fi
+}
+
+# Docker's address pools (see _docker_networks in common.sh): ~30 networks per machine.
+# `wpsite stop` releases a site's network, so normally only running sites hold one.
+# Networks without a running container are either sites stopped by an OLDER wpsite
+# (whose stop kept the network — `wpsite stop --all` releases them) or leftovers of
+# other projects (`docker network prune` removes networks no container uses).
+_doctor_networks() {
+  local nets n idle_site idle_other tab
+  tab="$(printf '\t')"
+  nets="$(_docker_networks)"
+  n="$(printf '%s\n' "$nets" | grep -c . || true)"
+  idle_site="$(printf '%s\n' "$nets" | grep -cE "^wpsite_.+_default${tab}0$" || true)"
+  idle_other="$(printf '%s\n' "$nets" | grep -E "${tab}0$" | grep -vcE "^wpsite_(.+_default|proxy)${tab}" || true)"
+  if [ "${n:-0}" -ge $((WPSITE_NET_POOL_APPROX - 5)) ]; then
+    log_warn "docker networks: $n of about $WPSITE_NET_POOL_APPROX possible — new sites may fail to start"
+  else
+    log_ok "docker networks: $n of about $WPSITE_NET_POOL_APPROX possible"
+  fi
+  [ "${idle_site:-0}" -gt 0 ] \
+    && log_info "  $idle_site held by sites that aren't running — release them: wpsite stop --all"
+  [ "${idle_other:-0}" -gt 0 ] \
+    && log_info "  $idle_other not wpsite's and unused — remove them: docker network prune"
+  return 0
 }
