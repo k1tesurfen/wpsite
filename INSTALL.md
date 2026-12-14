@@ -1,14 +1,19 @@
 # Installing wpsite — step-by-step (no coding experience needed)
 
-> **Update (wpsite 0.2.0):** installing is now one line in Terminal — it also installs
-> mandos and the Homebrew dependencies, and the apps update themselves afterwards:
+> **Update:** installing is now one line in Terminal. Install **Homebrew** first (Step 2
+> below), then:
 >
 > ```
 > curl -fsSL https://github.com/k1tesurfen/wpsite/releases/latest/download/install.sh | bash
 > ```
 >
-> Then: start Docker Desktop once, set up mandos (Konfiguration → *Vom Team importieren*
-> → *Schlüssel überall installieren*), open wpsite. The steps below are the old manual way.
+> It installs everything else through Homebrew: mandos, yq, imagemagick, ffmpeg, rsync,
+> dnsmasq, Docker Desktop and Google Drive (both skipped when already there), plus
+> wpsite.app. Then it starts Docker, sets up the `*.test` addresses (password once),
+> checks port 80 and ends with `wpsite doctor`. Re-running it is always safe.
+> Then: set up mandos (Konfiguration → *Vom Team importieren* → *Schlüssel überall
+> installieren*), open wpsite — the app offers updates itself. The steps below are the
+> old manual way.
 
 > 🇩🇪 Deutsche Version: [INSTALL.de.md](INSTALL.de.md)
 

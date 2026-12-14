@@ -49,7 +49,7 @@ echo "✓ Linked $TARGET -> $SRC"
 echo
 echo "Next steps:"
 echo "  1) wpsite doctor"
-echo "     # if anything's missing: brew install yq imagemagick ffmpeg; brew install --cask docker"
+echo "     # if anything's missing: brew bundle --file=\"$ROOT/Brewfile\""
 echo "  2) mkdir -p ~/.config/wpsite && cp \"$ROOT/wpsite.yml.example\" ~/.config/wpsite/wpsite.yml"
 echo "  3) edit ~/.config/wpsite/wpsite.yml, then:  wpsite backup <client>"
 echo

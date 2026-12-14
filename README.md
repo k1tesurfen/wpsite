@@ -15,12 +15,38 @@ macOS with Apple Silicon (M1 or newer) and [Homebrew](https://brew.sh). In Termi
 curl -fsSL https://github.com/k1tesurfen/wpsite/releases/latest/download/install.sh | bash
 ```
 
-That installs **mandos** first if it's missing (wpsite needs it for client access), the
-Homebrew dependencies (yq, imagemagick, ffmpeg, Docker Desktop), **wpsite.app** into
-`/Applications` and the `wpsite` command into `/usr/local/bin`. Then start Docker Desktop
-once, and open wpsite — its first-run screen sets up the machine. Updates come from inside
-the app. ([Latest release](https://github.com/k1tesurfen/wpsite/releases/latest) — the app
+That installs everything below, starts Docker Desktop, sets up the `*.test` addresses and
+ends with `wpsite doctor`. Then open wpsite — its first-run screen sets up the machine.
+Updates come from inside the app. Re-running the one-liner is safe; it only adds what's
+missing. ([Latest release](https://github.com/k1tesurfen/wpsite/releases/latest) — the app
 isn't signed by Apple; the one-liner avoids the Gatekeeper prompt a browser download gets.)
+
+**What a machine needs** — all of it installed by the one-liner, all via Homebrew
+(the same list is in [`Brewfile`](Brewfile)):
+
+| What | How | For |
+|---|---|---|
+| Homebrew | **by hand first** — [brew.sh](https://brew.sh) (the installer stops with a hint) | installing everything else |
+| mandos | its own installer (run by ours) | client access: SSH, keys, Drive folders |
+| yq, imagemagick, ffmpeg | `brew` | config, image + video placeholders |
+| rsync | `brew` | macOS's built-in openrsync lacks options `push` uses |
+| dnsmasq | `brew` + `wpsite proxy install-dns` (password once) | `*.test` addresses without a password prompt per build |
+| Docker Desktop | `brew --cask` (skipped if already installed) | the replicas |
+| Google Drive | `brew --cask` (skipped if already installed) | shared drive: client registries, cloud backups |
+| wpsite.app + `wpsite` | GitHub release | the app and the command |
+
+Pulled automatically by wpsite on first use (no action needed): the `wordpress` image
+matching production, `mariadb:10.11`, `traefik:v3.7.8` (local proxy on port 80) and
+`axllent/mailpit:v1.30.4` (catches all mail). Proxy and Mailpit are pinned so every
+machine runs the same versions.
+
+**Port 80 must be free** for the local proxy. The installer warns if another program
+(MAMP, Valet, Local, Apache …) holds it.
+
+**Many sites per machine:** Docker has address room for about 30 networks. `wpsite stop`
+releases a site's network, so only *running* sites use one, and 30–60 built sites are
+fine. `wpsite doctor` shows the usage. Upgrading from a version before this change? Run
+`wpsite stop --all` once.
 
 Before using wpsite, set up mandos (see its README): `mandos client import` brings the
 team's clients onto your machine, `mandos client setup-key --all` installs your SSH key.
@@ -28,7 +54,7 @@ team's clients onto your machine, `mandos client setup-key --all` installs your 
 **From a checkout (development):**
 
 ```bash
-brew install yq imagemagick ffmpeg && brew install --cask docker-desktop
+brew bundle --file=Brewfile       # same dependencies the one-liner installs
 ./install.sh                      # symlinks bin/wpsite into /usr/local/bin
                                   #   (./install.sh --uninstall to remove)
 wpsite setup                      # base_dir + points mandos at the team file and Drive

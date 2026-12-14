@@ -44,6 +44,12 @@ cmd_doctor() {
     fail=1
   fi
 
+  # rsync: optional (push to a dev box; cloud copies fall back to cp). macOS's own
+  # openrsync lacks options push uses — the installer adds Homebrew's real rsync.
+  if have rsync && _rsync_is_openrsync; then
+    log_info "rsync is macOS's openrsync (limited) → $(_pkg_hint rsync rsync)"
+  fi
+
   # Docker daemon
   if have docker; then
     if docker info >/dev/null 2>&1; then

@@ -46,7 +46,7 @@ jobs:
           sudo install -m755 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
           shellcheck --version
       - name: Run shellcheck
-        run: shellcheck -x bin/wpsite lib/*.sh install.sh
+        run: shellcheck -x bin/wpsite lib/*.sh install.sh scripts/install.sh
 
   test:
     strategy:
