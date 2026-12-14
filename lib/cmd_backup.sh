@@ -14,6 +14,8 @@ _backup_cleanup() {
     log_debug "Cleaning up remote temp dir ${_WPSITE_CLEAN_TMP}..."
     wpsite_ssh "${_WPSITE_CLEAN_TARGET:-}" "rm -rf '${_WPSITE_CLEAN_TMP}'" 2>/dev/null || true
   fi
+  # A WP Staging download interrupted mid-way (lib/wpstaging.sh) — never a half file left.
+  if [ -n "${_WPSTG_INCOMING:-}" ]; then rm -rf "$_WPSTG_INCOMING"; fi
   ssh_close_mux
 }
 
@@ -348,19 +350,39 @@ cmd_backup() {
 
   # Full (real media) is the DEFAULT; --light opts into placeholder media. --full is
   # still accepted (now a no-op) so existing scripts/callers don't break.
-  local all=0 full=1 persist=0 client=""
+  local all=0 full=1 persist=0 client="" wpstg=0 media_flag=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --all)     all=1; shift ;;
-      --full)    full=1; shift ;;
-      --light)   full=0; shift ;;
+      --full)    full=1; media_flag=1; shift ;;
+      --light)   full=0; media_flag=1; shift ;;
       --persist) persist=1; shift ;;
+      --wpstg)   wpstg=1; shift ;;
       -*) die "Unknown flag: $1" ;;
       *) client="$1"; shift ;;
     esac
   done
 
   config_require_registry
+
+  # --wpstg: a WP Staging Pro backup INSTEAD of our own (lib/wpstaging.sh) — one client,
+  # an existing wpsite client (it never registers anyone; that stays our own backup's job).
+  if [ "$wpstg" = 1 ]; then
+    [ "$all" = 0 ] || die "--wpstg backs up one client at a time (no --all)."
+    [ "$media_flag" = 0 ] && [ "$persist" = 0 ] || die "--wpstg makes a WP Staging backup — --light/--full/--persist don't apply."
+    [ -n "$client" ] || die "Usage: wpsite backup <client> --wpstg"
+    require_client "$client"
+    require_access "$client"
+    ssh_setup_mux
+    trap _backup_cleanup EXIT
+    _remote_wp_prepare "$client"
+    local wrc=0
+    _wpstg_backup_client "$client" backup || wrc=$?
+    _backup_cleanup
+    trap - EXIT
+    [ "$wrc" = 0 ] || die "$client: WP Staging backup failed."
+    return 0
+  fi
 
   # Determine the target client list (sequential — one remote server at a time).
   local clients=() c new_client=0

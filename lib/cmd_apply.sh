@@ -1,10 +1,13 @@
 # shellcheck shell=bash
 # wpsite apply <client> — run the (locally-rehearsed) upgrade ON PRODUCTION, in place.
 # NEVER copies replica data back; it re-runs the same WP-CLI updates against the live
-# site, after taking a fresh backup as a rollback point. Heavily guarded: typed
-# confirmation, a terminal, one client at a time. Rollback is intentionally MANUAL
-# (an untested automated prod-rollback would be its own footgun) — apply points you at
-# the fresh backup and the steps.
+# site, after taking a WP Staging Pro backup as the rollback point (restorable from
+# wp-admin; a verified copy goes to Drive). Our OWN full backup runs only with
+# --no-wpstg — the user's decision (Dec 2026): the .wpstg covers DB + all files incl.
+# media, and the rehearsal cycle already holds a recent own backup for diagnosis.
+# Heavily guarded: typed confirmation, a terminal, one client at a time. Rollback is
+# intentionally MANUAL (an untested automated prod-rollback would be its own footgun) —
+# apply points you at the backup and the steps.
 #
 # IMPORTANT: this command performs real, irreversible changes on a production server.
 
@@ -343,8 +346,8 @@ _pf_php_free_kb() { # ssh_target wp_root path
   return 0
 }
 
-_apply_preflight() { # client ssh_target wp_root
-  local client="$1" t="$2" root="$3" out line
+_apply_preflight() { # client ssh_target wp_root [wpstg 1|0]
+  local client="$1" t="$2" root="$3" wpstg="${4:-1}" out line
   _PF_FAIL=0
   log_info "Preflight for '$client' ($t:$root) — nothing is changed yet"
 
@@ -419,23 +422,29 @@ _apply_preflight() { # client ssh_target wp_root
     *)     _pf_fail "could not check whether the server can download updates" ;;
   esac
 
-  # Backup staging dir (the fresh backup runs first).
-  local stage need=""
-  stage="$(_remote_staging_base "$client" "$t")"
-  local latest; latest="$(latest_backup_dir "$client" 2>/dev/null || true)"
-  [ -n "$latest" ] && need="$(du -sk "$latest" 2>/dev/null | cut -f1 || true)"
-  out="$(wpsite_ssh "$t" "mkdir -p '$stage' 2>/dev/null; f='$stage/.wpsite-probe-'\$\$; if ( : > \"\$f\" ) 2>/dev/null && rm -f \"\$f\"; then echo OK; else echo FAIL; fi; df -Pk '$stage' 2>/dev/null | awk 'NR==2 {print \"FREE \" \$4}'" </dev/null 2>/dev/null || true)"
-  if ! printf '%s\n' "$out" | grep -qx OK; then
-    _pf_fail "backup staging dir not writable: $stage (set remote_tmp for $client in wpsite's registry)"
-  else
-    local sfree svia=""; sfree="$(printf '%s\n' "$out" | awk '/^FREE / {print $2}' || true)"
-    if [ -z "$sfree" ]; then sfree="$(_pf_php_free_kb "$t" "$root" "$stage")"; [ -n "$sfree" ] && svia=", via PHP"; fi
-    if [ -n "$sfree" ] && [ -n "$need" ] && [ "$sfree" -lt $((need * 12 / 10)) ]; then
-      _pf_fail "backup staging dir $stage has $((sfree / 1024)) MB free$svia, the last backup was $((need / 1024)) MB"
+  # Backup staging dir — only when apply takes its own backup (--no-wpstg).
+  if [ "$wpstg" != 1 ]; then
+    local stage need=""
+    stage="$(_remote_staging_base "$client" "$t")"
+    local latest; latest="$(latest_backup_dir "$client" 2>/dev/null || true)"
+    [ -n "$latest" ] && need="$(du -sk "$latest" 2>/dev/null | cut -f1 || true)"
+    out="$(wpsite_ssh "$t" "mkdir -p '$stage' 2>/dev/null; f='$stage/.wpsite-probe-'\$\$; if ( : > \"\$f\" ) 2>/dev/null && rm -f \"\$f\"; then echo OK; else echo FAIL; fi; df -Pk '$stage' 2>/dev/null | awk 'NR==2 {print \"FREE \" \$4}'" </dev/null 2>/dev/null || true)"
+    if ! printf '%s\n' "$out" | grep -qx OK; then
+      _pf_fail "backup staging dir not writable: $stage (set remote_tmp for $client in wpsite's registry)"
     else
-      _pf_ok "backup staging dir: $stage${sfree:+ ($((sfree / 1024)) MB free$svia)}"
+      local sfree svia=""; sfree="$(printf '%s\n' "$out" | awk '/^FREE / {print $2}' || true)"
+      if [ -z "$sfree" ]; then sfree="$(_pf_php_free_kb "$t" "$root" "$stage")"; [ -n "$sfree" ] && svia=", via PHP"; fi
+      if [ -n "$sfree" ] && [ -n "$need" ] && [ "$sfree" -lt $((need * 12 / 10)) ]; then
+        _pf_fail "backup staging dir $stage has $((sfree / 1024)) MB free$svia, the last backup was $((need / 1024)) MB"
+      else
+        _pf_ok "backup staging dir: $stage${sfree:+ ($((sfree / 1024)) MB free$svia)}"
+      fi
     fi
   fi
+
+  # The WP Staging Pro restore point apply takes first (lib/wpstaging.sh). Read-only here.
+  if [ "$wpstg" = 1 ]; then _wpstg_preflight "$client" "$t" "$root"
+  else _pf_info "WP Staging backup: SKIPPED (--no-wpstg) — no wp-admin restore point"; fi
 
   # --- Shown, never blocking ---
   _apply_preflight_plan "$client" "$t" "$root"
@@ -475,6 +484,7 @@ _apply_preflight_plan() { # client ssh_target wp_root
 # test mail, write whatever reports exist, and say clearly what happened.
 _AP_FINISHED=0; _AP_MAINT=0; _AP_UPDATES_DONE=0; _AP_OK=1; _AP_RC=1; _AP_HELD=""; _APPLY_MAIL_NOTE=""
 _AP_CLIENT=""; _AP_T=""; _AP_ROOT=""; _AP_DIR=""; _AP_STAMP=""; _AP_BACKUP=""; _AP_CORE_BEFORE=""
+_AP_WPSTG=""
 
 _apply_step_hook() { _prod_maintenance_refresh "$_AP_T" "$_AP_ROOT" >/dev/null 2>&1 || true; }
 
@@ -500,6 +510,7 @@ _apply_arm() { # client ssh_target wp_root
   _AP_CLIENT="$1"; _AP_T="$2"; _AP_ROOT="$3"
   _AP_FINISHED=0; _AP_MAINT=0; _AP_UPDATES_DONE=0; _AP_OK=1; _AP_RC=1
   _AP_DIR=""; _AP_STAMP=""; _AP_BACKUP=""; _AP_CORE_BEFORE=""; _AP_HELD=""; _APPLY_MAIL_NOTE=""
+  _AP_WPSTG=""
   trap _apply_exit_trap EXIT
   trap _apply_signal_trap INT TERM
 }
@@ -523,7 +534,7 @@ _apply_finish() { # normal|abort
 
   # 1) End state. Only relevant once maintenance was switched on.
   if [ "$_AP_MAINT" = 1 ]; then
-    log_info "[4/5] Deciding the end state (maintenance is still ON)..."
+    log_info "[5/6] Deciding the end state (maintenance is still ON)..."
     # Maintenance stays ON only when the site is really broken: WordPress doesn't boot, or
     # the HOME page (seen through our gate) is a fatal / 5xx / no answer. Everything else is
     # compared with the baseline and reported — a hidden login page that 404s every day
@@ -580,7 +591,7 @@ _apply_finish() { # normal|abort
 
   # 2) What does a VISITOR see now? (skipped while we deliberately hold maintenance)
   if [ "$state" != "held" ] && [ -n "$urls" ] && [ -s "$urls" ]; then
-    log_info "[5/5] Verifying the live site..."
+    log_info "[6/6] Verifying the live site..."
     local vurls="$urls" hu
     if [ -n "$_AP_HELD" ] && [ "$_AP_HELD" != all ]; then
       # Pages of held sites show the 503 on purpose — only the live ones are verified.
@@ -650,12 +661,16 @@ _apply_finish() { # normal|abort
     problems) live_txt="PROBLEMS — $(grep -c '^broken' "$dir/verify.compare.txt" 2>/dev/null || grep -vc '^ok' "$dir/verify.txt") page(s) worked before and don't now (see verify.compare.txt)" ;;
     *)        live_txt="$live" ;;
   esac
-  local summary
-  summary="$(printf '\nFinal check (%s):\n  End state:   %s\n  Live check:  %s\n  Test mail:   %s%s\n  Updates:     %s\n  Rollback:    %s\n' \
+  local summary rollback="${_AP_BACKUP:-}"
+  # No own backup (the default since Dec 2026) → the WP Staging backup is the rollback.
+  if [ -z "$rollback" ]; then
+    case "${_AP_WPSTG:-}" in /*) rollback="the WP Staging backup (below)" ;; *) rollback="(none taken)" ;; esac
+  fi
+  summary="$(printf '\nFinal check (%s):\n  End state:   %s\n  Live check:  %s\n  Test mail:   %s%s\n  Updates:     %s\n  Rollback:    %s\n  WP Staging:  %s\n' \
     "$([ "$mode" = normal ] && echo "run completed" || echo "APPLY INCOMPLETE — aborted")" \
     "$end_txt" "$live_txt" "$mail" "${_APPLY_MAIL_NOTE:-}$([ -n "${_APPLY_MAIL_TO:-}" ] && [ "$mail" != skipped ] && echo " → $_APPLY_MAIL_TO")" \
     "$([ "$_AP_UPDATES_DONE" = 1 ] && { [ "$_AP_OK" = 1 ] && echo ok || echo "with problems (see update.log)"; } || echo "not completed")" \
-    "${_AP_BACKUP:-(none taken)}")"
+    "$rollback" "${_AP_WPSTG:-(none taken)}")"
   printf '%s\n' "$summary" >&2
   [ -n "$dir" ] && printf '%s\n' "$summary" >> "$dir/report.txt"
   [ -n "$dir" ] && log_info "Report: $dir/report.txt   WP-CLI log: $dir/update.log"
@@ -667,6 +682,7 @@ _apply_finish() { # normal|abort
     [ "$mode" = abort ] && log_error "APPLY INCOMPLETE — see the final check above."
     [ "$mode" = normal ] && log_error "Production apply finished WITH PROBLEMS — see the final check above."
     [ -s "$dir/plugins.reconcile.txt" ] && log_error "Plugin activation problems: $dir/plugins.reconcile.txt"
+    case "$_AP_WPSTG" in /*) log_error "Fastest rollback: restore the WP Staging backup in wp-admin → WP Staging → Backups (copy: $_AP_WPSTG)." ;; esac
     [ -n "$_AP_BACKUP" ] && log_error "Manual rollback: restore $_AP_BACKUP (db.sql + prior versions from plugins.before.csv)."
     _AP_RC=1
   fi
@@ -674,11 +690,12 @@ _apply_finish() { # normal|abort
 }
 
 cmd_apply() {
-  local client="" check_only=0
+  local client="" check_only=0 wpstg=1
   while [ $# -gt 0 ]; do
     case "$1" in
       --check) check_only=1; shift ;;
-      -*) die "Unknown flag: $1 (usage: wpsite apply <client> [--check])" ;;
+      --no-wpstg) wpstg=0; shift ;;
+      -*) die "Unknown flag: $1 (usage: wpsite apply <client> [--check] [--no-wpstg])" ;;
       *) [ -z "$client" ] || die "Unexpected argument: $1"; client="$1"; shift ;;
     esac
   done
@@ -714,7 +731,7 @@ cmd_apply() {
   fi
 
   # Preflight: everything checked BEFORE the backup, the confirmation, anything.
-  if ! _apply_preflight "$client" "$ssh_target" "$wp_root"; then
+  if ! _apply_preflight "$client" "$ssh_target" "$wp_root" "$wpstg"; then
     die "Not applying to '$client' — fix the preflight failures above first."
   fi
   if [ "$check_only" = 1 ]; then
@@ -724,19 +741,43 @@ cmd_apply() {
 
   # Hard confirmation: type the client name. No --yes bypass.
   log_warn "This UPGRADES PRODUCTION for '$client' ($ssh_target:$wp_root)."
-  log_warn "It is irreversible. A fresh backup will be taken as a rollback point."
+  log_warn "It is irreversible."
+  if [ "$wpstg" = 1 ]; then
+    log_warn "First a WP Staging backup (the rollback point): EVERY existing .wpstg on the server is deleted, one new one is kept."
+  else
+    log_warn "WITHOUT a WP Staging backup (--no-wpstg) — no wp-admin restore point; a full own backup is taken instead."
+  fi
   _confirm_prod "$client" || die "Aborted (confirmation did not match)."
 
   # From here on, every exit goes through _apply_finish.
   _apply_arm "$client" "$ssh_target" "$wp_root"
 
-  # 1) Fresh backup = rollback point. No backup -> we do not touch production.
-  log_info "[1/5] Fresh production backup (rollback point)..."
-  _backup_one_client "$client" "0" \
-    || die "Backup failed — refusing to upgrade production without a rollback point."
-  # shellcheck disable=SC2012  # timestamp dirs; mtime sort via ls is fine
-  _AP_BACKUP="$(ls -td "$(client_backup_dir "$client")"/*/ 2>/dev/null | head -1 || true)"
-  _AP_BACKUP="${_AP_BACKUP%/}"
+  # 1) WP Staging Pro backup = the restore point that works from wp-admin alone. Can't be
+  # made → no apply (--no-wpstg is the explicit opt-out). Before our own backup and long
+  # before maintenance, so a failure leaves the site exactly as it was.
+  if [ "$wpstg" = 1 ]; then
+    log_info "[1/6] WP Staging backup (restore point in wp-admin)..."
+    _wpstg_backup_client "$client" apply \
+      || die "WP Staging backup failed — refusing to upgrade production without it (override: --no-wpstg)."
+    _AP_WPSTG="$_WPSTG_RESULT"
+  else
+    log_info "[1/6] WP Staging backup SKIPPED (--no-wpstg)."
+    _AP_WPSTG="skipped (--no-wpstg)"
+  fi
+
+  # 2) Our own backup — ONLY without WP Staging (--no-wpstg), then it is the rollback
+  # point: FULL mode (real media; light mode would need ImageMagick on the server and
+  # restore no media). No backup -> we do not touch production.
+  if [ "$wpstg" = 1 ]; then
+    log_info "[2/6] Own production backup: not needed — the WP Staging backup is the rollback point."
+  else
+    log_info "[2/6] Fresh production backup (rollback point, full)..."
+    _backup_one_client "$client" 1 \
+      || die "Backup failed — refusing to upgrade production without a rollback point."
+    # shellcheck disable=SC2012  # timestamp dirs; mtime sort via ls is fine
+    _AP_BACKUP="$(ls -td "$(client_backup_dir "$client")"/*/ 2>/dev/null | head -1 || true)"
+    _AP_BACKUP="${_AP_BACKUP%/}"
+  fi
 
   _AP_STAMP="$(date +%Y%m%d_%H%M%S)"
   _AP_DIR="$(client_base "$client")/applies/$_AP_STAMP"
@@ -754,7 +795,7 @@ cmd_apply() {
   [ "$is_ms" = 1 ] && _ms_active_snapshot "$dir" before _prod_wp "$ssh_target" "$wp_root"
 
   # 2) Maintenance mode on — and refuse to update production unprotected.
-  log_info "[2/5] Maintenance mode ON..."
+  log_info "[3/6] Maintenance mode ON..."
   _WPSITE_MAINT_TOKEN="$(_maintenance_token)"
   # Mark maintenance as (possibly) on BEFORE switching it on: a half-successful "on" (page
   # uploaded, gate or lock failed) must be cleaned up by _apply_finish like any other exit —
@@ -767,7 +808,7 @@ cmd_apply() {
   # 3) The critical section: no `set -e` here — every step is checked explicitly and the
   # run always proceeds to _apply_finish (the traps are only the safety net).
   set +e
-  log_info "[3/5] Updating core/plugins/themes on PRODUCTION..."
+  log_info "[4/6] Updating core/plugins/themes on PRODUCTION..."
   _run_updates "$dir" "$is_ms" _prod_wp "$ssh_target" "$wp_root" || _AP_OK=0
   _prod_wp "$ssh_target" "$wp_root" cache flush >/dev/null 2>&1
   _apply_step_hook

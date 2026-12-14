@@ -12,7 +12,7 @@ set -euo pipefail
 exec 2>&1
 REPO="$1"
 # shellcheck source=/dev/null
-for f in common.sh cloud.sh cmd_backup.sh cmd_build.sh cmd_upgrade.sh cmd_apply.sh; do source "$REPO/lib/$f"; done
+for f in common.sh cloud.sh wpstaging.sh cmd_backup.sh cmd_build.sh cmd_upgrade.sh cmd_apply.sh; do source "$REPO/lib/$f"; done
 
 require() { :; }; ssh_setup_mux() { :; }; ssh_close_mux() { :; }
 _latest_upgrade_dir() { printf '/tmp/rehearsed'; }
@@ -20,6 +20,10 @@ _remote_wp_prepare() { :; }
 _write_client_report_de() { :; }
 _confirm_prod() { echo "CONFIRMED" >> "$FI_LOG"; return 0; }
 _backup_one_client() { _fi_call "backup" || return 1; mkdir -p "$(client_backup_dir "$1")/20260101_000000"; return 0; }
+# WP Staging (wpstaging.bats covers its internals): one remote call each, so a failing
+# preflight probe / a failing restore point are injected like every other call.
+_wpstg_preflight() { if _fi_call "wpstg preflight"; then _pf_ok "WP Staging ok"; else _pf_fail "WP Staging probe failed"; fi; }
+_wpstg_backup_client() { _fi_call "wpstg backup" || return 1; _WPSTG_RESULT="/drive/acme.wpstg"; return 0; }
 
 # Count this call; fail it if it's the chosen one.
 _fi_call() {

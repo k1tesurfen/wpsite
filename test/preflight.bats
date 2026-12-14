@@ -11,7 +11,8 @@ setup() {
   export WPSITE_CONFIG="$CFG" WPSITE_TEAM_CONFIG="$CFG" MANDOS_STUB_CONFIG="$CFG"
   export MANDOS_BIN="$REPO/test/fixtures/mandos-stub"
   source "$REPO/lib/common.sh"
-  for f in cmd_backup.sh cmd_build.sh cmd_upgrade.sh cmd_apply.sh; do source "$REPO/lib/$f"; done
+  for f in cmd_backup.sh cmd_build.sh cmd_upgrade.sh cmd_apply.sh wpstaging.sh; do source "$REPO/lib/$f"; done
+  _wpstg_preflight() { _pf_ok "WP Staging Pro backup possible (stub)"; }   # real one: wpstaging.bats
   ROOT="$BATS_TEST_TMPDIR/server"; mkdir -p "$ROOT/wp-content/plugins" "$ROOT/wp-content/themes"
   wpsite_ssh() { shift; bash -c "$1"; }
   HOME_CODE=200; DL="HTTP 200"; PKG="https://x/a.zip"
@@ -81,9 +82,17 @@ setup() {
 @test "unwritable backup staging dir → abort with the remote_tmp hint" {
   [ "$(id -u)" = 0 ] && skip "root ignores permissions"
   mkdir -p "$BATS_TEST_TMPDIR/stage"; chmod 555 "$BATS_TEST_TMPDIR/stage"
-  run _apply_preflight acme u@h "$ROOT"
+  run _apply_preflight acme u@h "$ROOT" 0                # only checked with --no-wpstg
   chmod 755 "$BATS_TEST_TMPDIR/stage"
   [ "$status" -ne 0 ]; [[ "$output" == *"staging dir not writable"* ]]
+}
+
+@test "with WP Staging (the default) the backup staging dir is not checked — apply takes no own backup" {
+  [ "$(id -u)" = 0 ] && skip "root ignores permissions"
+  mkdir -p "$BATS_TEST_TMPDIR/stage"; chmod 555 "$BATS_TEST_TMPDIR/stage"
+  run _apply_preflight acme u@h "$ROOT" 1
+  chmod 755 "$BATS_TEST_TMPDIR/stage"
+  [[ "$output" != *"staging dir"* ]]
 }
 
 @test "SSH down → abort immediately" {
@@ -100,7 +109,7 @@ _no_df() { wpsite_ssh() { shift; bash -c "df() { return 1; }; $1"; }; }
   _no_df
   local inner; inner="$(declare -f _prod_wp)"
   eval "_prod_wp() { case \"\$*\" in *disk_free_space*) echo 'FREEB 5368709120'; return 0 ;; esac; ${inner#*\{}"
-  run _apply_preflight acme u@h "$ROOT"
+  run _apply_preflight acme u@h "$ROOT" 0               # 0 = --no-wpstg: the staging dir is checked
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   [[ "$output" == *"free space: 5120 MB (via PHP)"* ]]
   [[ "$output" == *"(5120 MB free, via PHP)"* ]]

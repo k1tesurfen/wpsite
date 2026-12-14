@@ -414,3 +414,21 @@ out="$(_report_runs ghost applies)"; [ -z "$out" ]'
   [ "$status" -eq 0 ]
   [[ "$output" == *__REACHED__* ]]
 }
+
+@test "WP Staging helpers: no answer / empty stores / unknown space -> do not abort" {
+  strict '
+    source "$REPO/lib/cloud.sh"; source "$REPO/lib/wpstaging.sh"
+    _prod_wp() { return 255; }                              # SSH down
+    client_base() { printf /nonexistent/acme; }; client_cloud_dir() { :; }
+    _wpstg_probe u@h /r
+    [ "$_WPSTG_STATE" = err ] || exit 91
+    _wpstg_unavailable_reason >/dev/null
+    _wpstg_stored_kb acme >/dev/null
+    _wpstg_cloud_dir acme >/dev/null
+    _wpstg_space_check acme >/dev/null
+    _wpstg_json_field "nothing" jobId >/dev/null
+    _md5_file /no/such/file >/dev/null
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *__REACHED__* ]]
+}

@@ -12,6 +12,7 @@ setup() {
   source "$REPO/lib/cmd_backup.sh"
   source "$REPO/lib/cmd_upgrade.sh"
   source "$REPO/lib/cmd_apply.sh"
+  source "$REPO/lib/wpstaging.sh"
   # neutralise infra
   require()          { :; }
   ssh_setup_mux()    { :; }
@@ -27,6 +28,8 @@ setup() {
   _prod_maintenance_lift_wp() { echo "maintenance LIFT_WP" >> "$CALLS"; }
   _remote_wp_prepare() { :; }
   _apply_preflight() { echo "PREFLIGHT" >> "$CALLS"; return 0; }   # own tests: preflight.bats
+  # WP Staging restore point: own tests in wpstaging.bats
+  _wpstg_backup_client() { echo "WPSTG" >> "$CALLS"; _WPSTG_RESULT="/drive/x.wpstg"; return 0; }
   # Safety net: nothing in these tests may ever reach a real server.
   wpsite_ssh() { printf 'SSH %s\n' "$*" >> "$CALLS"; return 0; }
   CALLS="$BATS_TEST_TMPDIR/calls"; : > "$CALLS"
@@ -76,9 +79,9 @@ apply_run() { cmd_apply "$@"; }
   grep -q PREFLIGHT "$CALLS"; ! grep -q CONFIRM_ASKED "$CALLS"
 }
 
-@test "apply: refuses to upgrade if the fresh backup fails" {
+@test "apply --no-wpstg: refuses to upgrade if the own backup fails" {
   _backup_one_client() { return 1; }
-  run apply_run acme
+  run apply_run acme --no-wpstg
   [ "$status" -ne 0 ]
   [[ "$output" == *"without a rollback point"* ]]
   ! grep -q 'core update' "$CALLS"   # never reached the upgrade
@@ -187,9 +190,9 @@ apply_run() { cmd_apply "$@"; }
   [[ "$output" == *"Test mail:   FAILED"* ]]
 }
 
-@test "apply: a failed backup still verifies live + sends the mail, and touches nothing" {
+@test "apply --no-wpstg: a failed backup still verifies live + sends the mail, and touches nothing" {
   _backup_one_client() { return 1; }
-  run apply_run acme
+  run apply_run acme --no-wpstg
   [ "$status" -ne 0 ]
   ! grep -q 'maintenance ON' "$CALLS"
   grep -q 'wp_mail' "$CALLS"
@@ -400,4 +403,40 @@ _stub_network() {
   [ "$(grep -c 'wp_mail' "$CALLS")" -eq 2 ]
   grep -q -- 'eval --url=https://shop.example.de/' "$CALLS"
   [[ "$output" == *"(2/2 sites)"* ]]
+}
+
+@test "apply: the WP Staging backup comes first; if it fails, nothing else runs" {
+  _wpstg_backup_client() { echo "WPSTG" >> "$CALLS"; return 1; }
+  _backup_one_client() { echo BACKUP_RAN >> "$CALLS"; return 0; }
+  run apply_run acme
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"WP Staging backup failed"*"--no-wpstg"* ]]
+  grep -q WPSTG "$CALLS"
+  ! grep -q BACKUP_RAN "$CALLS"; ! grep -q 'maintenance ON' "$CALLS"
+}
+
+@test "apply --no-wpstg: no WP Staging backup, a FULL own backup instead, the run continues" {
+  _wpstg_backup_client() { echo "WPSTG" >> "$CALLS"; return 1; }
+  _backup_one_client() { echo "BACKUP_RAN full=$2" >> "$CALLS"; return 0; }
+  run apply_run acme --no-wpstg
+  ! grep -q WPSTG "$CALLS"
+  grep -q 'BACKUP_RAN full=1' "$CALLS"; grep -q 'maintenance ON' "$CALLS"
+  [[ "$output" == *"WP Staging backup SKIPPED"* ]]
+}
+
+@test "apply: with WP Staging no own backup is taken (bluebase: light mode needed ImageMagick)" {
+  _backup_one_client() { echo BACKUP_RAN >> "$CALLS"; return 0; }
+  run apply_run acme
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q WPSTG "$CALLS"
+  ! grep -q BACKUP_RAN "$CALLS"
+  grep -q 'maintenance ON' "$CALLS"
+  [[ "$output" == *"[2/6] Own production backup: not needed"* ]]
+}
+
+@test "apply: the WP Staging copy is named in the final check as the rollback" {
+  _AP_WPSTG="/drive/x.wpstg"; _AP_BACKUP=""; _AP_FINISHED=0
+  run _apply_finish abort
+  [[ "$output" == *"Rollback:    the WP Staging backup (below)"* ]]
+  [[ "$output" == *"WP Staging:  /drive/x.wpstg"* ]]
 }

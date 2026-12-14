@@ -86,6 +86,21 @@ _mtime() { # path
   return 0
 }
 
+# MD5 hex digest of a file; empty when no tool can compute it. GNU coreutils has
+# `md5sum`, macOS has `md5 -q`; `openssl md5 -r` (same "<hex> *<file>" shape as md5sum)
+# covers anything else. Detected by capability — the WP Staging download verification
+# compares this against the server's digest. Run via $() — set -e safe.
+_md5_file() { # path
+  local h=""
+  if have md5sum; then h="$(md5sum "$1" 2>/dev/null | awk '{print $1}' || true)"
+  elif have md5; then h="$(md5 -q "$1" 2>/dev/null || true)"
+  elif have openssl; then h="$(openssl md5 -r "$1" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  case "$h" in *[!0-9a-f]*|'') return 0 ;; esac
+  printf '%s' "$h"
+  return 0
+}
+
 # macOS ships `openrsync` (Apple's BSD-licensed reimplementation, swapped in years ago to
 # drop the GPLv3 dependency of classic rsync) as /usr/bin/rsync. It self-identifies via
 # `rsync --version`'s first line starting with "openrsync:" instead of "rsync  version".
