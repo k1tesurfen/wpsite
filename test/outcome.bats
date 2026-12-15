@@ -162,7 +162,41 @@ _class() { awk -F'\t' -v n="$1" '$2==n {print $3; exit}' "$D/updates.outcome.tsv
   [[ "$output" != *"acme-custom"* ]] || [ -z "$_WPSITE_RUN_CLIENT" ]
   _WPSITE_RUN_CLIENT=acme run _report_missed_updates "$D"
   [[ "$output" != *"plugin:acme-custom"* ]]
-  [[ "$output" == *"plugin:advanced-custom-fields-pro"* ]]
+  [[ "$output" != *"plugin:advanced-custom-fields-pro"* ]]   # no package: expected, briefing has it
+  [[ "$output" == *"plugin:stubborn"* ]]
+}
+
+@test "a failing no-package update doesn't fail the run (arbeitsplatz-erde, Dec 2026)" {
+  runner() {
+    case "$*" in
+      *"--update=available --field=name") case "$*" in plugin*) printf 'advanced-custom-fields-pro\nakismet\n' ;; esac ;;
+      *update_package*) case "$*" in plugin*) printf 'name,update,update_version,update_package\nadvanced-custom-fields-pro,available,6.8,\nakismet,available,5.1,https://x/a.zip\n' ;; esac ;;
+      eval*WPSITE_BOOT_OK*) echo WPSITE_BOOT_OK ;;
+      "plugin update advanced-custom-fields-pro") echo "Warning: Das Aktualisierungspaket ist nicht verfügbar."; return 1 ;;
+      *) echo ok ;;
+    esac
+  }
+  run _run_updates "$D" 0 runner
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not updated: advanced-custom-fields-pro — no download package"* ]]
+  [[ "$output" != *"update failed"* ]]
+  _classify_updates "$D" acme
+  grep -q $'plugin\tadvanced-custom-fields-pro\tno-package' "$D/updates.outcome.tsv"
+}
+
+@test "a failing update WITH a package still fails the run" {
+  runner() {
+    case "$*" in
+      *"--update=available --field=name") case "$*" in plugin*) echo akismet ;; esac ;;
+      *update_package*) case "$*" in plugin*) printf 'name,update,update_version,update_package\nakismet,available,5.1,https://x/a.zip\n' ;; esac ;;
+      eval*WPSITE_BOOT_OK*) echo WPSITE_BOOT_OK ;;
+      "plugin update akismet") echo "Error: Download failed."; return 1 ;;
+      *) echo ok ;;
+    esac
+  }
+  run _run_updates "$D" 0 runner
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"plugin update failed: akismet"* ]]
 }
 
 @test "packages.csv never stores the download URL (it can carry a licence token)" {

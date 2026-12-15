@@ -492,7 +492,15 @@ _run_updates() { # dir is_multisite runner...
         >> "$dir/${kind}s.attempts.tsv"
       rm -f "$out"
       if [ "$ec" != 0 ]; then
-        rc=1; log_warn "  $kind update failed: $x"
+        # No download package was known BEFORE (licence/pro/custom — the preflight already
+        # said "won't update"): the attempt failing is the expected outcome, not a problem.
+        # It is still tried (some premium updaters only hand out the package at download
+        # time) and still listed in the briefing as no-package.
+        if _no_package "$dir/${kind}s.packages.csv" "$x"; then
+          log_info "  not updated: $x — no download package (licence/pro?), as planned"
+        else
+          rc=1; log_warn "  $kind update failed: $x"
+        fi
         _update_step_done
         if ! _site_boots "$@"; then
           _ulog_note "$logf" "STOP: site does not boot after '$kind update $x' — no further updates run"
@@ -537,6 +545,12 @@ _run_to() { # file cmd...
 _csv_col() { # file name col
   [ -f "$1" ] || return 0
   awk -F, -v n="$2" -v c="$3" 'NR>1 { x=$1; gsub(/^"|"$/,"",x); if (x==n) { v=$c; gsub(/^"|"$/,"",v); print v; exit } }' "$1" 2>/dev/null || true
+}
+
+# True when WordPress listed an update for <name> but NO download package (packages.csv
+# written by _run_updates before updating: name,update,update_version,"yes"|empty).
+_no_package() { # packages.csv name
+  [ "$(_csv_col "$1" "$2" 2)" = available ] && [ -z "$(_csv_col "$1" "$2" 4)" ]
 }
 
 _classify_updates() { # dir client
@@ -673,6 +687,7 @@ _report_missed_updates() { # dir
     csv_b="$dir/${kind}s.before.csv"; csv_a="$dir/${kind}s.after.csv"
     for n in $(_update_available_from_csv "$csv_b"); do
       [ -n "$(_update_skip_reason "$kind" "$n")" ] && continue
+      _no_package "$dir/${kind}s.packages.csv" "$n" && continue   # expected; in the briefing
       vb="$(awk -F, -v n="$n" 'NR>1 { x=$1; gsub(/^"|"$/,"",x); if (x==n) { print $2; exit } }' "$csv_b" 2>/dev/null || true)"
       va="$(awk -F, -v n="$n" 'NR>1 { x=$1; gsub(/^"|"$/,"",x); if (x==n) { print $2; exit } }' "$csv_a" 2>/dev/null || true)"
       if [ -n "$va" ] && [ "$vb" = "$va" ]; then
