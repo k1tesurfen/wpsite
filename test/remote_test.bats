@@ -61,7 +61,7 @@ EOF
       *WPSITE_BOOT_OK*)
         echo "WPSITE_BOOT_OK"
         ;;
-      *"which wp"*)
+      *"command -v wp"*)
         echo "/usr/local/bin/wp"
         ;;
       *"wp core version"*)
@@ -106,7 +106,7 @@ EOF
       *"[ -d '/var/www/acme' ]"*)
         return 0
         ;;
-      *"which wp"*)
+      *"command -v wp"*)
         echo "/usr/local/bin/wp"
         ;;
       *"wp core version"*)
@@ -137,7 +137,7 @@ EOF
       *"[ -d '/var/www/acme' ]"*)
         return 1
         ;;
-      *"which wp"*)
+      *"command -v wp"*)
         echo "/usr/local/bin/wp"
         ;;
       *"wp core version"*)
@@ -167,7 +167,7 @@ EOF
       *"[ -d '/var/www/acme' ]"*)
         return 0
         ;;
-      *"which wp"*)
+      *"command -v wp"*)
         echo "/usr/local/bin/wp"
         ;;
       *"wp core version --allow-root 2>/dev/null"*)
@@ -198,7 +198,7 @@ EOF
       *SSH_OK*)        echo SSH_OK ;;
       *"for cmd in"*)  printf "tar: OK\nphp: OK\nmysql: OK\nmysqldump: OK\n" ;;
       *"[ -d "*)       return 0 ;;
-      *"which wp"*)    echo /usr/local/bin/wp ;;
+      *"command -v wp"*)    echo /usr/local/bin/wp ;;
       *"2>&1"*)        echo "PHP Fatal error:  Failed opening required wpt-wp-cli.php"; return 255 ;;
       *"wp core version"*) return 255 ;;
     esac; }
@@ -216,6 +216,7 @@ EOF
     *SSH_OK*)       echo SSH_OK ;;
     *"for cmd in"*) printf "tar: OK\nphp: OK\n" ;;
     *WPSITE_PHAR_DIR*) echo "WPSITE_DIR /home/u/.wpsite" ;;
+    *WPSITE_PHP_PROBE*) echo "PHP 0 /usr/bin/php 8.3.1" ;;
     *"[ -d "*)      return 0 ;;
     cksum*)         return 1 ;;
     *"cat >"*)      cat >/dev/null ;;
@@ -246,7 +247,7 @@ EOF
     # wp-cli writes its errors to STDERR (as on ksk) — _site_boots discards them.
     *" eval "*)     echo 'Error: Too many positional arguments: "WPSITE_BOOT_OK";' >&2; return 1 ;;
     *"core is-installed"*) return 0 ;;
-    *"which wp"*)   echo /usr/local/bin/wp ;;
+    *"command -v wp"*)   echo /usr/local/bin/wp ;;
     *"wp core version"*) echo "7.1.2" ;;
   esac; }
   run cmd_test acme

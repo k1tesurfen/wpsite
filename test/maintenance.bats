@@ -156,7 +156,7 @@ _cmd_world() {
   export WPSITE_CONFIG="$CFG" WPSITE_TEAM_CONFIG="$CFG" MANDOS_STUB_CONFIG="$CFG"
   export MANDOS_BIN="$REPO/test/fixtures/mandos-stub"
   source "$REPO/lib/cmd_maintenance.sh"
-  ssh_setup_mux() { :; }; ssh_close_mux() { :; }
+  ssh_setup_mux() { :; }; ssh_close_mux() { :; }; _remote_wp_prepare() { :; }
   _prod_wp() { shift 2; case "$*" in *"option get home"*) echo "https://acme.example" ;; esac; }
   # visitors see the maintenance page while any lock file exists
   curl() { local o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done

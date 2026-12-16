@@ -21,6 +21,7 @@ setup() {
     shift; printf '%s\n' "$*" >> "$CALLS"
     case "$*" in
       *WPSITE_PHAR_DIR*)           [ "${NO_DIR:-0}" = 1 ] && return 1; echo "WPSITE_DIR /home/u/.wpsite" ;;
+      *WPSITE_PHP_PROBE*)          printf '%s\n' "${PROBE_OUT-PHP 0 /usr/bin/php-cli 8.3.1}" ;;
       cksum*)                      if [ -f "$REMOTE" ]; then cksum < "$REMOTE"; fi ;;
       *"cat >"*)                   cat > "$REMOTE" ;;
       *"wp-cli.phar\" core version"*) [ "$PHAR_OK" = 1 ] ;;
@@ -109,6 +110,7 @@ setup() {
     _wp_cli_cache() { printf "%s" "$CACHE"; }; _wp_cli_cache_warm() { [ -s "$CACHE" ]; }
     wpsite_ssh() { shift; case "$*" in
       *WPSITE_PHAR_DIR*) echo "WPSITE_DIR /home/u/.wpsite" ;;
+      *WPSITE_PHP_PROBE*) echo "PHP 0 /usr/bin/php-cli 8.3.1" ;;
       cksum*) return 1 ;; *"cat >"*) cat > "$REMOTE" ;;
       *"wp-cli.phar\" core version"*) return 0 ;;
       *"wp-cli.phar\" eval --skip-wordpress"*) echo "WPSITE ARGS OK" ;; *) return 255 ;; esac; }
@@ -117,13 +119,90 @@ setup() {
   [[ "$output" == *"bundled=1"* ]]
 }
 
-@test "_prod_wp: bundled runs php + the phar, host wp otherwise" {
-  _WPSITE_WP_BUNDLED=1; _WPSITE_REMOTE_PHAR=/home/u/.wpsite/wp-cli.phar
+@test "_prod_wp: bundled runs the found CLI php + the phar, host wp otherwise" {
+  _WPSITE_WP_MODE=bundled; _WPSITE_REMOTE_PHAR=/home/u/.wpsite/wp-cli.phar; _WPSITE_REMOTE_PHP=/opt/RZphp84/bin/php-cli
   _prod_wp u@h /var/www/x option get home >/dev/null
-  grep -q "cd '/var/www/x' && php .*\"/home/u/.wpsite/wp-cli.phar\" option get home  *--allow-root" "$CALLS"
-  : > "$CALLS"; _WPSITE_WP_BUNDLED=0
+  grep -q "cd '/var/www/x' && \"/opt/RZphp84/bin/php-cli\" -d .*\"/home/u/.wpsite/wp-cli.phar\" option get home  *--allow-root" "$CALLS"
+  : > "$CALLS"; _WPSITE_WP_MODE=host
   _prod_wp u@h /var/www/x option get home >/dev/null
   ! grep -q 'wp-cli.phar' "$CALLS"
+}
+
+# Regression (hoerrgmbh, Strato): no `which`, and the shell's `php` is the CGI build. The
+# host's /bin/wp (a phar with a php-cli shebang) works when run AS-IS — _prod_wp used to
+# wrap it in `php -d … $(which wp || echo wp)` and got "Status: 404 Not Found" back.
+@test "_prod_wp: host mode runs wp as-is — no which, no php wrapper" {
+  _WPSITE_WP_MODE=host
+  _prod_wp u@h /var/www/x option get home >/dev/null
+  grep -qx "cd '/var/www/x' && wp option get home  --allow-root" "$CALLS"
+  ! grep -qE 'which|php ' "$CALLS"
+}
+
+@test "prepare: host wp phar not runnable by itself -> runs THAT phar with the found CLI php (no upload)" {
+  wpsite_ssh() {
+    shift; printf '%s\n' "$*" >> "$CALLS"
+    case "$*" in
+      *WPSITE_PHP_PROBE*) printf 'HOSTWP phar /usr/bin/wp\nPHP 1 /opt/RZphp84/bin/php-cli 8.4.28\n' ;;
+      *'"/usr/bin/wp" core version'*) return 0 ;;
+      *'"/usr/bin/wp" eval --skip-wordpress'*) echo "WPSITE ARGS OK" ;;
+      *) return 1 ;;                                   # host wp as-is fails, nothing else
+    esac
+  }
+  run _remote_wp_prepare acme
+  [[ "$output" == *"using the host's wp-cli (/usr/bin/wp) via /opt/RZphp84/bin/php-cli"* ]]
+  _WPSITE_WP_PREPARED=""; _remote_wp_prepare acme 2>/dev/null
+  [ "$_WPSITE_WP_MODE" = host-php ]
+  [ "$_WPSITE_WP_BUNDLED" = 0 ]
+  [ "$(_remote_wp_cmd)" = '"/opt/RZphp84/bin/php-cli" -d memory_limit=512M -d max_execution_time=300 "/usr/bin/wp"' ]
+  ! grep -q 'cat >' "$CALLS"                          # nothing uploaded
+}
+
+@test "prepare: no CLI php on the server -> stays on host wp, uploads nothing, says so" {
+  HOST_WP_OK=0; PROBE_OUT=""
+  run _remote_wp_prepare acme
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no command-line PHP"* ]]
+  [ ! -e "$REMOTE" ]
+}
+
+@test "_remote_php_pick: same series first, else the host's own choice, else the newest" {
+  out=$'HOSTWP phar /bin/wp\nPHP 0 /opt/RZphp84/bin/php-cli 8.4.28\nPHP 1 /opt/RZphp82/bin/php-cli 8.2.36\nPHP 1 /opt/RZphp85/bin/php-cli 8.5.13'
+  [ "$(_remote_php_pick "$out" 8.2)" = "/opt/RZphp82/bin/php-cli 8.2.36" ]
+  [ "$(_remote_php_pick "$out" 7.4)" = "/opt/RZphp84/bin/php-cli 8.4.28" ]
+  out=$'PHP 1 /opt/RZphp56/bin/php-cli 5.6.40\nPHP 1 /opt/RZphp810/bin/php-cli 8.10.1\nPHP 1 /opt/RZphp85/bin/php-cli 8.5.13'
+  [ "$(_remote_php_pick "$out" "")" = "/opt/RZphp810/bin/php-cli 8.10.1" ]
+  [ -z "$(_remote_php_pick "PHP 0 relative/php 8.4.1" "")" ]   # never an unsafe path
+}
+
+# The probe script itself, run by a real local shell against a fake server: no `which`,
+# a CGI `php` on PATH (Strato), CLI builds under a hoster folder, wp a phar whose shebang
+# names one of them.
+@test "_remote_php_probe: finds CLI builds, ignores the CGI php, classifies the host wp" {
+  F="$BATS_TEST_TMPDIR/srv"; mkdir -p "$F/bin" "$F/opt/RZphp82/bin" "$F/opt/RZphp84/bin"
+  for v in 8.2 8.4; do printf '#!/bin/sh\necho "PHP %s.9 (cli) (built: x)"\n' "$v" > "$F/opt/RZphp${v/./}/bin/php-cli"; done
+  printf '#!/bin/sh\necho "PHP 8.4.28 (cgi-fcgi) (built: x)"\n' > "$F/bin/php"
+  printf '#!%s\n<?php\n' "$F/opt/RZphp84/bin/php-cli" > "$F/bin/wp"
+  chmod +x "$F"/bin/* "$F"/opt/*/bin/*
+  wpsite_ssh() { shift; PATH="$F/bin:/usr/bin:/bin" bash -c "$*"; }
+  WPSITE_REMOTE_PHP_GLOBS="$F/opt/RZphp*/bin/php-cli"
+  out="$(_remote_php_probe u@h 8.2)"
+  grep -qx "HOSTWP phar $F/bin/wp" <<<"$out"
+  grep -qx "PHP 0 $F/opt/RZphp84/bin/php-cli 8.4.9" <<<"$out"      # the shebang's php
+  grep -qx "PHP 1 $F/opt/RZphp82/bin/php-cli 8.2.9" <<<"$out"
+  ! grep -q "$F/bin/php " <<<"$out"                                # CGI never offered
+  [ "$(_remote_php_pick "$out" 8.2)" = "$F/opt/RZphp82/bin/php-cli 8.2.9" ]
+  # Plesk/CloudLinux: phpdbg-style neighbours must never be executed (php83dbg hung gerfin).
+  printf '#!/bin/sh\ntouch "%s/ran-dbg"; sleep 30\n' "$F" > "$F/opt/RZphp84/bin/php84dbg"; chmod +x "$F/opt/RZphp84/bin/php84dbg"
+  WPSITE_REMOTE_PHP_GLOBS="$F/opt/RZphp84/bin/php*"
+  _remote_php_probe u@h >/dev/null
+  [ ! -e "$F/ran-dbg" ]
+  printf '#!/bin/bash\nexec php wp-cli.phar "$@"\n' > "$F/bin/wp"            # a wrapper
+  grep -qx "HOSTWP shell $F/bin/wp" <<<"$(_remote_php_probe u@h)"
+}
+
+@test "lint: no remote 'which', and wp-cli is wrapped in php only by _remote_wp_cmd" {
+  ! grep -nE '(^|[^a-z_])which (wp|php)' "$REPO"/lib/*.sh
+  [ "$(grep -n 'memory_limit=512M' "$REPO"/lib/*.sh | grep -v 'docker exec' | grep -vc '^\S*common.sh:.*printf\|WPSITE_WP_PHP')" -eq 0 ]
 }
 
 @test "prepare: uploads to the folder the server offers (Mittwald: \$HOME not writable) and runs it from there" {

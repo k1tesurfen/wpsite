@@ -253,13 +253,15 @@ _td_meta() { # folder domain-url
 # clients.<c>.wp_cli: bundled (gerfin, checkdomain/Plesk chroot): the host's `wp` is a
 # WP-Toolkit wrapper that fatals, so the payload must route EVERY wp call through
 # `php $HOME/<phar>` — including the ones inside $(...) and the `command -v wp` check.
-@test "bundled wp-cli: every wp call runs via php + the uploaded phar" {
+@test "bundled wp-cli: every wp call runs via the found CLI php + the uploaded phar" {
   PHPLOG="$BATS_TEST_TMPDIR/php.log"; : > "$PHPLOG"
   printf '#!/bin/bash\necho "$*" >> %q\nwhile [ $# -gt 0 ]; do case "$1" in *wp-cli.phar) shift; break;; *) shift;; esac; done\nexec %q "$@"\n' \
-    "$PHPLOG" "$STUB/wp" > "$STUB/php"
+    "$PHPLOG" "$STUB/wp" > "$STUB/php-cli"
+  chmod +x "$STUB/php-cli"
+  printf '#!/bin/sh\necho "Status: 404 Not Found"; exit 1\n' > "$STUB/php"   # Strato's CGI php
   chmod +x "$STUB/php"
-  { printf 'WP_ROOT=%q\nREMOTE_TMP=%q\nFULL_BACKUP=1\nBACKUP_MODE=full\nSWEEP_BASE=\nSWEEP_PREFIX=x\nWPSITE_WP_PHAR=%q\nHOME=%q\nexport WP_ROOT REMOTE_TMP FULL_BACKUP BACKUP_MODE SWEEP_BASE SWEEP_PREFIX WPSITE_WP_PHAR HOME\n' \
-      "$ROOT" "$OUT" "$BATS_TEST_TMPDIR/home/.wpsite/wp-cli.phar" "$BATS_TEST_TMPDIR/home"
+  { printf 'WP_ROOT=%q\nREMOTE_TMP=%q\nFULL_BACKUP=1\nBACKUP_MODE=full\nSWEEP_BASE=\nSWEEP_PREFIX=x\nWPSITE_WP_PHAR=%q\nWPSITE_WP_PHP=%q\nHOME=%q\nexport WP_ROOT REMOTE_TMP FULL_BACKUP BACKUP_MODE SWEEP_BASE SWEEP_PREFIX WPSITE_WP_PHAR WPSITE_WP_PHP HOME\n' \
+      "$ROOT" "$OUT" "$BATS_TEST_TMPDIR/home/.wpsite/wp-cli.phar" "$STUB/php-cli" "$BATS_TEST_TMPDIR/home"
     _backup_remote_script
   } | env PATH="$STUB:$PATH" bash -s
   grep -q "$BATS_TEST_TMPDIR/home/.wpsite/wp-cli.phar db export" "$PHPLOG"

@@ -26,17 +26,11 @@ _prod_wp() { # ssh_target wp_root wp-args...
   # Safely shell-escape all remaining arguments to preserve quoting/spaces over SSH
   local escaped_args
   escaped_args="$(printf '%q ' "$@")"
-  # Detect if the remote wp command is a shell script wrapper (like on Mittwald).
-  # If so, run it directly; otherwise run with PHP memory & time overrides.
-  local remote_cmd
-  # Host wp unusable → our uploaded phar (see _remote_wp_prepare); no sniffing needed.
+  # WHICH wp-cli runs is decided once by _remote_wp_prepare: the host's wp AS-IS (never
+  # wrapped in `php …` — on Strato the shell's php is the CGI build), else a found CLI PHP
+  # running the host's or wpsite's phar. See the block comment in common.sh.
   # stdout is DATA: PHP diagnostics from noisy plugins are moved to stderr (_wp_filtered).
-  if [ "${_WPSITE_WP_BUNDLED:-0}" = 1 ]; then
-    _wp_filtered wpsite_ssh "$t" "cd '$root' && $(_remote_wp_cmd) $escaped_args --allow-root"
-    return
-  fi
-  remote_cmd="wp_bin=\$(which wp 2>/dev/null || echo wp); if [ -f \"\$wp_bin\" ] && head -n1 \"\$wp_bin\" 2>/dev/null | grep -qE \"sh|bash\"; then wp $escaped_args --allow-root; else php -d memory_limit=512M -d max_execution_time=300 \"\$wp_bin\" $escaped_args --allow-root; fi"
-  _wp_filtered wpsite_ssh "$t" "cd '$root' && $remote_cmd"
+  _wp_filtered wpsite_ssh "$t" "cd '$root' && $(_remote_wp_cmd) $escaped_args --allow-root"
 }
 
 # --- Maintenance mode that survives WordPress's own updater --------------------------

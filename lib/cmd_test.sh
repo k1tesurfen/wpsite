@@ -83,11 +83,12 @@ cmd_test() {
   # Test the SAME wp-cli backup/apply will use (host wp, else wpsite's bundled phar).
   _remote_wp_prepare "$client"
   local wp_cmd; wp_cmd="$(_remote_wp_cmd)"
-  if [ "$_WPSITE_WP_BUNDLED" = 1 ]; then
-    log_info "  Remote WP-CLI: wpsite's bundled phar $_WPSITE_REMOTE_PHAR (host wp unusable)"
+  if [ "$_WPSITE_WP_MODE" != host ]; then
+    log_info "  Remote WP-CLI: $(_remote_wp_desc)"
   else
-    local wp_bin; wp_bin="$(wpsite_ssh "$ssh_target" "which wp 2>/dev/null || echo wp" || true)"
-    log_info "  Remote WP-CLI path: $wp_bin"
+    # `command -v` is a shell builtin — Strato and Mittwald's chroot have no `which`.
+    local wp_bin; wp_bin="$(wpsite_ssh "$ssh_target" "command -v wp 2>/dev/null || echo wp" </dev/null | tr -d '\r' || true)"
+    log_info "  Remote WP-CLI: the host's wp ($wp_bin), run as-is"
   fi
 
   local wp_version

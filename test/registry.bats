@@ -322,7 +322,7 @@ _stub_test_remote() { # pass|fail
     *"[ -d "*)      [ "$TEST_MODE" = pass ] ;;
     *"core is-installed"*) [ "$TEST_MODE" = pass ] ;;
     *WPSITE_BOOT_OK*) [ "$TEST_MODE" = pass ] && echo WPSITE_BOOT_OK ;;
-    *"which wp"*)   echo /usr/local/bin/wp ;;
+    *"command -v wp"*)   echo /usr/local/bin/wp ;;
     *"core version"*) [ "$TEST_MODE" = pass ] && echo 7.1.2 ;;
   esac; }
 }

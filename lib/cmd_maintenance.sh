@@ -34,6 +34,7 @@ cmd_maintenance() {
   t="$(client_get "$client" ssh)"; root="$(client_get "$client" wp_root)"
   ssh_setup_mux
   trap ssh_close_mux EXIT
+  _remote_wp_prepare "$client"     # the status check reads `home` via _prod_wp
 
   if [ "$action" = off ]; then
     log_info "Lifting maintenance on '$client' ($t:$root)..."

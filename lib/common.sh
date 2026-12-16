@@ -975,32 +975,46 @@ ssh_close_mux() {
   rm -rf "$WPSITE_SSH_CONTROL_DIR"
 }
 
-# --- Bundled WP-CLI fallback -------------------------------------------------------
-# Some hosts ship a `wp` that cannot run from our SSH login and offer no way to fix it.
-# checkdomain/Plesk (client gerfin): /usr/local/bin/wp is WP-Toolkit's wrapper, which
-# require_once's a file under /usr/local/psa that the chrooted shell cannot see — every
-# call fatals. `php` itself works there. So when the host's wp can't boot the site,
-# wpsite uploads its OWN wp-cli.phar (the host cache <base_dir>/.cache/wp-cli.phar, same
-# one builds use) to the server (see _remote_phar_dir) and runs `php <phar>` instead. Detected, not
-# configured: no registry key. The host's wp stays the first choice because managed hosts'
-# wrappers (Mittwald) pick the site's PHP version, which a bare `php` might not.
+# --- Remote WP-CLI resolution (host wp → host phar via CLI PHP → bundled phar) ----------
+# Which wp-cli runs on a production server is DETECTED once per command
+# (_remote_wp_prepare, after ssh_setup_mux) and then used by every caller through
+# _remote_wp_cmd: _prod_wp, `test`, the backup payload (WPSITE_WP_PHP/WPSITE_WP_PHAR), the
+# redirect/maintenance/WP Staging paths. No registry key. Three options, in order:
 #
-# "Runs" is not enough, though: the host's wp must also pass ARGUMENTS intact. Some
-# Mittwald accounts (ksk, maute-areal) carry an old wrapper ending in
-# `php_cli wp-cli.phar $@` — unquoted, so every argument is re-split at spaces.
-# `wp core version` still works, but `wp eval 'echo "…";'` (apply's boot check, the
-# preflight's HTTPS probe, the test mail) and `wp db query "SELECT …"` all die with
-# "Too many positional arguments". apply then reported "WP-CLI can't boot WordPress" on a
-# perfectly healthy site while `wpsite test` said READY. _remote_wp_args_ok probes this
-# (without booting WordPress), and a splitting wrapper counts as unusable.
+#  host     — the host's `wp`, run AS-IS. Managed hosts know best: Mittwald's wrapper picks
+#             the site's PHP, Strato's /bin/wp is a phar whose shebang names the right CLI
+#             PHP (/opt/RZphp84/bin/php-cli). It is never wrapped in `php …`: on Strato the
+#             shell's `php` is the CGI build (`php -v` says cgi-fcgi), so the old
+#             `php -d … $(which wp)` printed HTTP headers + "404" — and the box has no
+#             `which` either, so the path was lost before that (client hoerrgmbh).
+#             No memory/time overrides needed: CLI PHP has max_execution_time=0, and
+#             WP-CLI lifts memory_limit to -1 once WordPress boots (measured on hoerrgmbh).
+#             WP_CLI_PHP_ARGS does NOT help here — it only applies when wp-cli relaunches
+#             itself, not to a directly executed phar (measured).
+#  host-php — the host's wp is a phar that can't run by itself (no exec bit, a shebang
+#             pointing at a CGI php): run THAT file with a CLI PHP we found.
+#  bundled  — the host's wp is unusable altogether (checkdomain/Plesk, client gerfin:
+#             WP-Toolkit's wrapper require_once's a file the chrooted shell can't see;
+#             Mittwald's old `php_cli wp-cli.phar $@` wrapper that re-splits arguments —
+#             ksk, maute-areal): upload wpsite's OWN wp-cli.phar (<base_dir>/.cache) to
+#             a writable folder (_remote_phar_dir) and run it with a CLI PHP we found.
 #
-# WHERE the phar goes is probed too (_remote_phar_dir): the remote $HOME first, then the
-# client's remote_tmp, then a private /tmp/wpsite-<uid>. Mittwald's chrooted SSH login
-# (maute-areal) has $HOME=/home/www/p…/. — not writable, so a $HOME-only upload failed
-# and every wp eval (WP Staging's probe) died on the splitting wrapper instead.
-_WPSITE_REMOTE_PHAR=""                      # absolute REMOTE path, set by _remote_wp_prepare
-_WPSITE_WP_BUNDLED=0                        # read by _prod_wp / _remote_wp_cmd
+# "Runs" means `core version` works AND arguments arrive intact (_remote_wp_args_ok: a
+# spaced argument through `eval --skip-wordpress`, no WordPress loaded). A splitting
+# wrapper counts as unusable: apply used to report "WP-CLI can't boot WordPress" on a
+# healthy site while `wpsite test` said READY.
+#
+# A "CLI PHP" is found by _remote_php_probe: candidates whose `-v` says "(cli)" — the
+# CGI/FPM builds hosts put on PATH as `php` can't run wp-cli. See there for the list.
+_WPSITE_WP_MODE=host                        # host | host-php | bundled
+_WPSITE_REMOTE_PHAR=""                      # absolute REMOTE path of the phar (host-php/bundled)
+_WPSITE_REMOTE_PHP=""                       # absolute REMOTE path of the CLI PHP (host-php/bundled)
+_WPSITE_REMOTE_PHP_VERSION=""               # its version, for messages
+_WPSITE_WP_BUNDLED=0                        # 1 = mode bundled (kept for callers/tests)
 _WPSITE_WP_PREPARED=""                      # client already probed in this process
+# Hoster-specific CLI PHP locations (globs, expanded on the server). Strato, Plesk,
+# CloudLinux (alt-php), cPanel (ea-php), self-built, Debian/Ubuntu versioned binaries.
+WPSITE_REMOTE_PHP_GLOBS="${WPSITE_REMOTE_PHP_GLOBS:-/opt/RZphp*/bin/php-cli /opt/plesk/php/*/bin/php /opt/alt/php*/usr/bin/php /opt/cpanel/ea-php*/root/usr/bin/php /usr/local/php*/bin/php /usr/local/bin/php[0-9]* /usr/bin/php[0-9]*}"
 
 # Is <path> safe to embed in a remote command line inside single/double quotes?
 _remote_path_ok() { case "$1" in /*) case "$1" in *[!A-Za-z0-9._/@+-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
@@ -1009,7 +1023,8 @@ _remote_path_ok() { case "$1" in /*) case "$1" in *[!A-Za-z0-9._/@+-]*) return 1
 # path. Candidates: $HOME/.wpsite → <remote_tmp>/.wpsite (when set and not /tmp) →
 # ${TMPDIR:-/tmp}/wpsite-<uid>. A folder must be ours, not a symlink, and is made 0700
 # (in a shared /tmp nobody else may swap the phar we then run on production). The uid
-# comes from bash's $UID: Mittwald's chroot has no `id` binary.
+# comes from bash's $UID: Mittwald's chroot has no `id` binary. The folder also gets an
+# .htaccess that denies web access: on Strato $HOME IS the webspace root (…/htdocs).
 _remote_phar_dir() { # ssh_target client
   local extra out
   extra="$(wclient_get "$2" remote_tmp 2>/dev/null || true)"
@@ -1025,6 +1040,7 @@ for d in "$HOME/.wpsite" "$b" "${TMPDIR:-/tmp}/wpsite-$u"; do
   [ -L "$d" ] && continue
   [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || continue
   [ -O "$d" ] && chmod 700 "$d" 2>/dev/null && [ -w "$d" ] || continue
+  [ -e "$d/.htaccess" ] || printf "%s\n" "<IfModule mod_authz_core.c>" "Require all denied" "</IfModule>" "<IfModule !mod_authz_core.c>" "Deny from all" "</IfModule>" > "$d/.htaccess" 2>/dev/null || :
   echo "WPSITE_DIR $d"; exit 0
 done
 exit 1' </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^WPSITE_DIR //p' | head -n1 || true)"
@@ -1032,21 +1048,121 @@ exit 1' </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/^WPSITE_DIR //p' | head 
   printf '%s' "$out"
 }
 
-# Decide host-wp vs bundled phar for <client> and set _WPSITE_WP_BUNDLED. Call once per
-# command AFTER ssh_setup_mux (repeat calls for the same client are free). Never fails:
-# if neither wp-cli boots, it stays on the host's wp so the caller surfaces the real error.
+# The PHP series (X.Y) the client's newest backup recorded, or empty. Prefers a CLI PHP of
+# the same series, so plugins run on the PHP they were last seen on.
+_client_php_series() { # client
+  local d v
+  d="$(latest_backup_dir "$1" 2>/dev/null || true)"
+  [ -n "$d" ] || return 0
+  v="$(grep -m1 '^PHP_VERSION=' "$d/meta.env" 2>/dev/null | cut -d= -f2- | tr -d '\r' || true)"
+  case "$v" in [0-9]*.[0-9]*) printf '%s' "$v" | cut -d. -f1-2 ;; esac
+  return 0
+}
+
+# One read-only SSH call that reports the host's wp and every CLI PHP on the server:
+#   HOSTWP <phar|shell> <path>   (the host's `wp`, via `command -v` — `which` is missing
+#                                 on Strato and in Mittwald's chroot)
+#   PHP <group> <path> <version> (group 0: the wp shebang's interpreter, php-cli, php,
+#                                 php<X.Y>/php<XY>; group 1: WPSITE_REMOTE_PHP_GLOBS)
+# Only binaries whose `-v` says "(cli)" are reported — CGI/FPM builds can't run wp-cli.
+# Only plain PHP NAMES are ever executed (php, php-cli, php84, php8.4): a Plesk/CloudLinux
+# /usr/local/bin also holds php83dbg (phpdbg — waits for input, hung the probe on gerfin),
+# php74ize, php80-config, php83-cgi. Each `-v` is capped at 5 s where `timeout` exists.
+_remote_php_probe() { # ssh_target [series X.Y]
+  local series="$2" globs="$WPSITE_REMOTE_PHP_GLOBS" s1="" s2=""
+  case "$series" in [0-9].[0-9]|[0-9].[0-9][0-9]) s1="php$series"; s2="php${series%%.*}${series#*.}" ;; esac
+  case "$globs" in *[!A-Za-z0-9._/*\[\]\ -]*) globs="" ;; esac
+  # shellcheck disable=SC2016  # expanded on the SERVER
+  wpsite_ssh "$1" 'WPSITE_PHP_PROBE=1
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout 5"
+chk() { [ -n "$2" ] && [ -f "$2" ] && [ -x "$2" ] || return 0
+  case "${2##*/}" in php|php-cli|php[0-9]|php[0-9][0-9]|php[0-9].[0-9]|php[0-9].[0-9][0-9]) ;; *) return 0 ;; esac
+  l="$($T "$2" -v </dev/null 2>/dev/null | head -n1)"
+  case "$l" in "PHP "*"(cli)"*) set -- "$1" "$2" $l; echo "PHP $1 $2 $4" ;; esac; }
+h="$(command -v wp 2>/dev/null)"
+if [ -n "$h" ] && [ -f "$h" ]; then
+  s="$(head -n1 "$h" 2>/dev/null)"
+  if printf "%s\n" "$s" | grep -qE "^#!.*(/|env )(ba|da|k|z)?sh( |$)"; then echo "HOSTWP shell $h"; else echo "HOSTWP phar $h"; fi
+  case "$s" in "#!"*) set -- ${s#??}
+    if [ "${1##*/}" = env ]; then shift; [ "$1" = -S ] && shift; i="$(command -v "$1" 2>/dev/null)"; else i="$1"; fi
+    chk 0 "$i" ;; esac
+fi
+for n in php-cli php '"$s1 $s2"'; do chk 0 "$(command -v "$n" 2>/dev/null)"; done
+for p in '"$globs"'; do chk 1 "$p"; done
+exit 0' </dev/null 2>/dev/null | tr -d '\r' | grep -E '^(HOSTWP|PHP) ' || true
+}
+
+# Pick the CLI PHP from _remote_php_probe's output, printed as "<path> <version>": the
+# first of the wanted series, else the first group-0 one (the host's own choice), else the
+# newest of the hoster locations. Duplicates (symlinks) don't matter — first wins.
+_remote_php_pick() { # probe_output [series X.Y]
+  printf '%s\n' "$1" | awk -v want="$2" '
+    $1 != "PHP" { next }
+    !pathok($3) { next }
+    { n++; g[n] = $2; p[n] = $3; v[n] = $4 }
+    function pathok(s) { return s ~ /^\/[A-Za-z0-9._\/@+-]+$/ }
+    function newer(a, b,   x, y, i, k) {   # a > b, numeric per dotted part
+      split(a, x, "."); split(b, y, ".")
+      for (i = 1; i <= 3; i++) { if (x[i] + 0 != y[i] + 0) return x[i] + 0 > y[i] + 0 }
+      return 0 }
+    END {
+      if (want != "") for (i = 1; i <= n; i++) if (index(v[i] ".", want ".") == 1) { print p[i], v[i]; exit }
+      for (i = 1; i <= n; i++) if (g[i] == 0) { print p[i], v[i]; exit }
+      b = 0; for (i = 1; i <= n; i++) if (!b || newer(v[i], v[b])) b = i
+      if (b) print p[b], v[b]
+    }'
+  return 0
+}
+
+# Does the current selection (_remote_wp_cmd) run on the server — `core version` AND
+# arguments intact? Sets the mode first; resets to host on failure.
+_remote_wp_try() { # ssh_target wp_root mode phar
+  _WPSITE_WP_MODE="$3"; _WPSITE_REMOTE_PHAR="$4"
+  _WPSITE_WP_BUNDLED=0; [ "$3" = bundled ] && _WPSITE_WP_BUNDLED=1
+  if wpsite_ssh "$1" "cd '$2' && $(_remote_wp_cmd) core version --allow-root >/dev/null 2>&1" </dev/null \
+     && _remote_wp_args_ok "$1" "$2" "$(_remote_wp_cmd)"; then
+    return 0
+  fi
+  _WPSITE_WP_MODE=host; _WPSITE_WP_BUNDLED=0; _WPSITE_REMOTE_PHAR=""
+  return 1
+}
+
+# Decide which wp-cli runs on <client>'s server (see the block comment above). Call once
+# per command AFTER ssh_setup_mux (repeat calls for the same client are free). Never
+# fails: if nothing works it stays on the host's wp so the caller surfaces the real error.
 _remote_wp_prepare() { # client
-  local client="$1" t root cache want have_sum dir
+  local client="$1" t root series probe pick host_wp cache want have_sum dir phar
   [ "$_WPSITE_WP_PREPARED" = "$client" ] && return 0
   _WPSITE_WP_PREPARED="$client"
-  _WPSITE_WP_BUNDLED=0
+  _WPSITE_WP_MODE=host; _WPSITE_WP_BUNDLED=0
+  _WPSITE_REMOTE_PHAR=""; _WPSITE_REMOTE_PHP=""; _WPSITE_REMOTE_PHP_VERSION=""
   t="$(client_get "$client" ssh)"; root="$(client_get "$client" wp_root)"
   if wpsite_ssh "$t" "cd '$root' && wp core version --allow-root >/dev/null 2>&1" </dev/null; then
     _remote_wp_args_ok "$t" "$root" wp && return 0
-    log_warn "$client: the host's wp-cli splits arguments at spaces (a wrapper with an unquoted \$@) — wp eval / db query would fail; trying wpsite's bundled wp-cli"
+    log_warn "$client: the host's wp-cli splits arguments at spaces (a wrapper with an unquoted \$@) — wp eval / db query would fail; looking for another way to run wp-cli"
   else
-    log_warn "$client: the host's wp-cli does not boot the site from this SSH login — trying wpsite's bundled wp-cli"
+    log_warn "$client: the host's wp-cli does not boot the site from this SSH login — looking for another way to run wp-cli"
   fi
+
+  series="$(_client_php_series "$client")"
+  probe="$(_remote_php_probe "$t" "$series")"
+  pick="$(_remote_php_pick "$probe" "$series")"
+  if [ -z "$pick" ]; then
+    log_warn "  no command-line PHP on the server (only CGI/FPM builds, or none) — keeping the host's wp"
+    log_warn "  if the host has one somewhere unusual, add its path to WPSITE_REMOTE_PHP_GLOBS"
+    return 0
+  fi
+  _WPSITE_REMOTE_PHP="${pick%% *}"; _WPSITE_REMOTE_PHP_VERSION="${pick#* }"
+  log_info "  command-line PHP: $_WPSITE_REMOTE_PHP ($_WPSITE_REMOTE_PHP_VERSION)"
+
+  # host-php: the host's own wp phar, run with that PHP.
+  host_wp="$(printf '%s\n' "$probe" | sed -n 's/^HOSTWP phar //p' | head -n1)"
+  if _remote_path_ok "$host_wp" && _remote_wp_try "$t" "$root" host-php "$host_wp"; then
+    log_warn "  using the host's wp-cli ($host_wp) via $_WPSITE_REMOTE_PHP for $client"
+    return 0
+  fi
+
+  # bundled: upload wpsite's own phar.
   _wp_cli_cache_warm || { log_warn "  no local wp-cli.phar to upload (run: wpsite prefetch)"; return 0; }
   cache="$(_wp_cli_cache)"
   dir="$(_remote_phar_dir "$t" "$client" || true)"
@@ -1055,21 +1171,18 @@ _remote_wp_prepare() { # client
     log_warn "  set clients.$client.remote_tmp in wpsite's registry to a writable folder above the docroot"
     return 0
   fi
-  _WPSITE_REMOTE_PHAR="$dir/wp-cli.phar"
+  phar="$dir/wp-cli.phar"
   want="$(cksum < "$cache" | awk '{print $1 "-" $2}')"
-  have_sum="$(wpsite_ssh "$t" "cksum 2>/dev/null < '$_WPSITE_REMOTE_PHAR'" </dev/null \
+  have_sum="$(wpsite_ssh "$t" "cksum 2>/dev/null < '$phar'" </dev/null \
     | awk '{print $1 "-" $2}' || true)"
   if [ "$want" != "$have_sum" ]; then
-    log_info "  uploading wp-cli.phar to $_WPSITE_REMOTE_PHAR ..."
-    wpsite_ssh "$t" "cat > '$_WPSITE_REMOTE_PHAR.tmp' && mv -f '$_WPSITE_REMOTE_PHAR.tmp' '$_WPSITE_REMOTE_PHAR'" < "$cache" \
+    log_info "  uploading wp-cli.phar to $phar ..."
+    wpsite_ssh "$t" "cat > '$phar.tmp' && mv -f '$phar.tmp' '$phar'" < "$cache" \
       || { log_warn "  could not upload wp-cli.phar to $dir"; return 0; }
   fi
-  _WPSITE_WP_BUNDLED=1
-  if wpsite_ssh "$t" "cd '$root' && $(_remote_wp_cmd) core version --allow-root >/dev/null 2>&1" </dev/null \
-     && _remote_wp_args_ok "$t" "$root" "$(_remote_wp_cmd)"; then
-    log_warn "  using bundled wp-cli ($_WPSITE_REMOTE_PHAR) for $client"
+  if _remote_wp_try "$t" "$root" bundled "$phar"; then
+    log_warn "  using bundled wp-cli ($phar) via $_WPSITE_REMOTE_PHP for $client"
   else
-    _WPSITE_WP_BUNDLED=0
     log_warn "  the bundled wp-cli does not boot the site either — keeping the host's wp"
   fi
   return 0
@@ -1084,12 +1197,23 @@ _remote_wp_args_ok() { # ssh_target wp_root wp_cmd
     | tr -d '\r' | grep -qx 'WPSITE ARGS OK'
 }
 
-# The remote command that invokes wp-cli, as a string for a remote shell. Plain `wp` unless _remote_wp_prepare selected the bundled phar.
+# The remote command that invokes wp-cli, as a string for a remote shell: plain `wp`
+# (host mode), else "<cli php> -d … <phar>". The ONLY place that wraps wp-cli in PHP.
 _remote_wp_cmd() {
-  if [ "${_WPSITE_WP_BUNDLED:-0}" = 1 ]; then
-    printf 'php -d memory_limit=512M -d max_execution_time=300 "%s"' "$_WPSITE_REMOTE_PHAR"
+  if [ "${_WPSITE_WP_MODE:-host}" != host ] && [ -n "$_WPSITE_REMOTE_PHAR" ]; then
+    printf '"%s" -d memory_limit=512M -d max_execution_time=300 "%s"' "${_WPSITE_REMOTE_PHP:-php}" "$_WPSITE_REMOTE_PHAR"
   else
     printf 'wp'
   fi
+  return 0
+}
+
+# One line for humans: which wp-cli the server runs.
+_remote_wp_desc() {
+  case "${_WPSITE_WP_MODE:-host}" in
+    host-php) printf "the host's wp-cli %s via %s (PHP %s)" "$_WPSITE_REMOTE_PHAR" "$_WPSITE_REMOTE_PHP" "$_WPSITE_REMOTE_PHP_VERSION" ;;
+    bundled)  printf "wpsite's bundled wp-cli %s via %s (PHP %s) — the host's wp is unusable" "$_WPSITE_REMOTE_PHAR" "$_WPSITE_REMOTE_PHP" "$_WPSITE_REMOTE_PHP_VERSION" ;;
+    *)        printf "the host's wp" ;;
+  esac
   return 0
 }

@@ -25,11 +25,12 @@ _backup_cleanup() {
 _backup_remote_script() {
   cat <<'REMOTE_EOF'
     set -e
-    # Host wp unusable (Plesk chroot, see _remote_wp_prepare) — use the phar wpsite
-    # uploaded instead (absolute path). A FUNCTION, so every wp call below, including the
-    # `command -v wp` check and the ones inside $(...), picks it up unchanged.
+    # Host wp not usable as-is (see _remote_wp_prepare) — run a phar (the host's own or
+    # the one wpsite uploaded) with the command-line PHP wpsite found (absolute paths; a
+    # bare `php` is the CGI build on Strato). A FUNCTION, so every wp call below,
+    # including the `command -v wp` check and the ones inside $(...), picks it up unchanged.
     if [ -n "${WPSITE_WP_PHAR:-}" ]; then
-      wp() { php -d memory_limit=512M -d max_execution_time=300 "$WPSITE_WP_PHAR" "$@"; }
+      wp() { "${WPSITE_WP_PHP:-php}" -d memory_limit=512M -d max_execution_time=300 "$WPSITE_WP_PHAR" "$@"; }
     fi
     # identify (ImageMagick) is only needed to measure media for placeholders.
     REQUIRED="wp tar"; [ -z "$FULL_BACKUP" ] && REQUIRED="$REQUIRED identify"
@@ -217,14 +218,15 @@ _backup_one_client() { # client full_flag persist_flag
   mkdir -p "$dest"
 
   _remote_wp_prepare "$client"
-  local wp_phar=""; [ "$_WPSITE_WP_BUNDLED" = 1 ] && wp_phar="$_WPSITE_REMOTE_PHAR"
+  local wp_phar="" wp_php=""
+  if [ "$_WPSITE_WP_MODE" != host ]; then wp_phar="$_WPSITE_REMOTE_PHAR"; wp_php="$_WPSITE_REMOTE_PHP"; fi
 
   # The remote script is piped to `bash -s` over stdin — no embedding in a command
   # argument (its quotes/heredocs stay safe), no tmux. Output streams live.
   log_info "Running remote backup (streaming output)..."
   if ! {
-    printf 'WP_ROOT=%q\nREMOTE_TMP=%q\nFULL_BACKUP=%q\nBACKUP_MODE=%q\nSWEEP_BASE=%q\nSWEEP_PREFIX=%q\nWPSITE_WP_PHAR=%q\nexport WP_ROOT REMOTE_TMP FULL_BACKUP BACKUP_MODE SWEEP_BASE SWEEP_PREFIX WPSITE_WP_PHAR\n' \
-      "$wp_root" "$remote_tmp" "$full_flag" "$mode" "$sweep_base" "wpsite_${client}_" "$wp_phar"
+    printf 'WP_ROOT=%q\nREMOTE_TMP=%q\nFULL_BACKUP=%q\nBACKUP_MODE=%q\nSWEEP_BASE=%q\nSWEEP_PREFIX=%q\nWPSITE_WP_PHAR=%q\nWPSITE_WP_PHP=%q\nexport WP_ROOT REMOTE_TMP FULL_BACKUP BACKUP_MODE SWEEP_BASE SWEEP_PREFIX WPSITE_WP_PHAR WPSITE_WP_PHP\n' \
+      "$wp_root" "$remote_tmp" "$full_flag" "$mode" "$sweep_base" "wpsite_${client}_" "$wp_phar" "$wp_php"
     _backup_remote_script
   } | wpsite_ssh "$ssh_target" bash -s; then
     log_error "$client: remote backup failed (see output above)."
