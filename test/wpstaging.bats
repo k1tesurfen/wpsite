@@ -28,6 +28,7 @@ setup() {
   POLLS="$BATS_TEST_TMPDIR/polls"; : > "$POLLS"
   export WPSITE_WPSTG_POLL=0
   PRO=1; OLD_CLI=0; QUEUE_STATE=running; FREE_KB=10000000; JOB_RESULT=finish; RUNNING_POLLS=1; NEW_KB=40; KEEP_UNDELETABLE=""
+  V6151=0                                          # 1 → behave like WP Staging Pro 6.15.1 (solid-unit)
   CLOUD=""                                         # set → client_cloud_dir answers it
   client_cloud_dir() { [ -n "$CLOUD" ] && printf '%s' "$CLOUD"; return 0; }
 
@@ -41,7 +42,7 @@ setup() {
       *"wpstg backupCreate"*) [ "$OLD_CLI" = 1 ] && { echo "Error: 'backupCreate' is not a registered subcommand"; return 1; }
                               echo "create $*" >> "$CALLS"; _fake_create "$@" ;;
       *"wpstg status"*)       [ "$OLD_CLI" = 1 ] && { echo "Error: 'status' is not a registered subcommand"; return 1; }
-                              _fake_status ;;
+                              if [ "$V6151" = 1 ]; then _fake_status_6151; else _fake_status; fi ;;
       *"wpstg backup-create"*) [ "$OLD_CLI" = 1 ] || return 1; echo "create $*" >> "$CALLS"; _fake_create "$@" ;;
       *"wpstg backup-status"*) [ "$OLD_CLI" = 1 ] || return 1; _fake_status_old ;;
       *"cron event run wpstg_queue_process"*) echo "nudge" >> "$CALLS" ;;
@@ -78,7 +79,18 @@ _fake_create() {
     printf 'Success: Backup prepared with Job ID %s_6b1f9bfa6f8177.45967584\nUse the "wp wpstg backup-status %s_6b1f9bfa6f8177.45967584" command to check its status.\n' "$name" "$name"
     return 0
   fi
-  echo "${name}_6b1be1ab457008.86981194"
+  if [ "$V6151" = 1 ]; then
+    # 6.15.1 as on solid-unit: the plugin's own [info] line on every boot; the name only
+    # from a POSITIONAL name= (else the domain); --quiet is consumed by wp-cli as the global
+    # flag, which then suppresses the Success line — the only place the id is printed.
+    name=""; for a in "$@"; do case "$a" in name=*) name="${a#name=}" ;; esac; done
+    echo "[info] WP Staging - Queue Table Upgrade Error: Duplicate column name 'available_at'"
+    [ "$quiet" = 1 ] && return 0
+    printf 'Success: Backup prepared with Job ID %s_6b225a68032692.38106789\nUse the "wp wpstg backup-status '"'"'%s_6b225a68032692.38106789'"'"'" command to check its status.\n' "${name:-www.acme.example}" "${name:-www.acme.example}"
+    return 0
+  fi
+  if [ "$quiet" = 1 ]; then echo "${name}_6b1be1ab457008.86981194"; return 0; fi
+  printf 'Success: Backup prepared with Job ID %s_6b1be1ab457008.86981194\n' "$name"
 }
 _new_file() { printf '%s/acme.example_20261213-120000_deadbeef.wpstg' "$SRV"; }
 _fake_status() {
@@ -95,6 +107,23 @@ _fake_status() {
       [ -f "$(_new_file)" ] || head -c $((NEW_KB * 1024)) /dev/urandom > "$(_new_file)"
       printf 'Success: This Backup has already been finished.\n{\n    "backupSize": %s,\n    "isGlitchInBackup": false,\n    "glitchReason": "",\n    "isRunning": false,\n    "statusTitle": "Finalizing Backup",\n    "jobId": "deadbeef",\n    "job_done": true\n}\n' "$((NEW_KB * 1024))" ;;
   esac
+}
+# WP Staging Pro 6.15.1's status (solid-unit): the newest queue row decides. Mid-chunk it
+# has no result yet → exit 1 "Could not find any DTO…"; between chunks an ended step says
+# "isRunning": false next to "still being processed"; only the final step is "finished".
+_fake_status_6151() {
+  echo x >> "$POLLS"
+  local n; n="$(grep -c . "$POLLS")"
+  if [ "$n" -le "$RUNNING_POLLS" ]; then
+    if [ "$n" = 7 ]; then                          # one ended step; 6 "no DTO" errors in a row before it
+      printf 'This job is still being processed.\n{\n    "isRunning": false,\n    "percentage": 74,\n    "step": %s,\n    "statusTitle": "Backup Uploads",\n    "jobId": "deadbeef"\n}\n' "$n"
+      return 0
+    fi
+    echo "Error: Could not find any DTO associated to latest Action for the Job ID www.acme.example_6b225a68032692.38106789. Dto: "
+    return 1
+  fi
+  [ -f "$(_new_file)" ] || head -c $((NEW_KB * 1024)) /dev/urandom > "$(_new_file)"
+  printf 'Success: This Backup has already been finished.\n{\n    "isGlitchInBackup": false,\n    "isRunning": false,\n    "jobId": "deadbeef"\n}\n'
 }
 # WP Staging Pro 6.7.2's backup-status: the latest action's DTO. An intermediate step that
 # has ended ALSO says "isRunning": false — only the final step says "already been finished".
@@ -302,4 +331,38 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
   [ "$(_wpstg_json_field "$j" glitchReason)" = "" ]
   [ "$(_wpstg_json_field "$j" statusTitle)" = "Finalizing Backup" ]
   [ "$(_wpstg_json_field "$j" jobId)" = 32d3d9a4 ]
+}
+
+@test "WP Staging Pro 6.15.1 (solid-unit): positional options, id without --quiet, mid-chunk status errors mean running" {
+  V6151=1; RUNNING_POLLS=12                        # 12 polls: 11 "no DTO" errors (5 in a row used to abort), 1 ended step
+  run _wpstg_backup_client acme apply
+  [ "$status" -eq 0 ] || { echo "$output"; cat "$CALLS"; return 1; }
+  grep -q '^create wpstg backupCreate name=wpsite-apply-[0-9-]* storages=local-storage ' "$CALLS"
+  ! grep -q -- '--quiet' "$CALLS"
+  [[ "$output" == *"(job wpsite-apply-"*"_6b225a68032692.38106789)"* ]]
+  [[ "$output" != *"lost track"* ]]
+  [ "$(grep -c . "$POLLS")" -eq 13 ]               # the intermediate "isRunning": false step was NOT taken as done
+  [ -f "$LOCAL/$(basename "$(_new_file)")" ]
+  ! grep -q UNEXPECTED "$CALLS"
+}
+
+@test "_wpstg_create: a version that ignores the name still yields the job id (domain-named)" {
+  _prod_wp() { printf "[info] WP Staging - Queue Table Upgrade Error: Duplicate column name 'available_at'\nSuccess: Backup prepared with Job ID www.acme.example_6b225a68032692.38106789\n"; }
+  run _wpstg_create u@acme /srv/acme wpsite-apply-x
+  [ "$status" -eq 0 ]
+  [ "$output" = "www.acme.example_6b225a68032692.38106789" ]
+}
+
+@test "_wpstg_create: no id → the error skips WP Staging's [info] noise" {
+  _prod_wp() { printf "[info] WP Staging - Queue Table Upgrade Error: Duplicate column name 'available_at'\nError: No valid storage found.\n"; }
+  run _wpstg_create u@acme /srv/acme wpsite-apply-x
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"did not start a backup: Error: No valid storage found."* ]]
+}
+
+@test "a real status error still gives up after five in a row" {
+  _fake_status() { echo x >> "$POLLS"; echo "Error: Could not find any Action associated to the Job ID."; return 1; }
+  run _wpstg_backup_client acme apply
+  [ "$status" -ne 0 ]; [[ "$output" == *"lost track"* ]]
+  [ "$(grep -c . "$POLLS")" -eq 5 ]
 }

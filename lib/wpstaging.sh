@@ -17,8 +17,8 @@
 #     is the YYYYMMDD_HHMMSS folder pattern only.
 #
 # Mechanics (WP Staging Pro ≥ 6.x, verified on buymysite with 6.19.0):
-#   `wp wpstg backupCreate --storages=local-storage --quiet` only QUEUES a job and prints
-#   its id; the plugin runs it in the background (a loopback request it fires itself,
+#   `wp wpstg backupCreate storages=local-storage` only QUEUES a job and prints its id
+#   ("Job ID …"); the plugin runs it in the background (a loopback request it fires itself,
 #   with the `wpstg_queue_process` cron hook as its fallback). `wp wpstg status <id>`
 #   reports running / finished (+ JSON) / failed. The finished file is
 #   <domain>_<date>_<internal-id>.wpstg, the internal id being the JSON's "jobId".
@@ -27,7 +27,10 @@
 #   there is no CLI command for either.
 #
 # Two CLI generations (_WPSTG_CLI, detected by the probe):
-#   new  (6.19 on buymysite): `wpstg backupCreate --name=… --storages=…`, `wpstg status <id>`.
+#   new  (6.19 on buymysite, 6.15.1 on solid-unit): `wpstg backupCreate`, `wpstg status <id>`.
+#        6.15.1 reads only POSITIONAL name=/storages= and its status exits 1 ("Could not
+#        find any DTO…") while a chunk runs — so options go both ways, without --quiet,
+#        and that error counts as "running" (see _wpstg_create / _wpstg_wait).
 #   old  (6.7.2 on baulandentwicklung): `wpstg backup-create name=… storages=…` — options
 #        are POSITIONAL key=value pairs, only --quiet is a flag — and `wpstg backup-status
 #        <id>`. Its status prints the latest queue action's DTO, so `"isRunning": false`
@@ -236,17 +239,25 @@ _wpstg_create() { # ssh_target wp_root name
     # The job ran and the id was lost (bauklimaneutral, Dec 2026). Read it from that line.
     out="$(_prod_wp "$1" "$2" wpstg backup-create "name=$3" storages=local-storage </dev/null 2>&1 | tr -d '\r' || true)"
   else
-    out="$(_prod_wp "$1" "$2" wpstg backupCreate --name="$3" --storages=local-storage --quiet </dev/null 2>&1 | tr -d '\r' || true)"
+    # Options BOTH ways, and no --quiet (solid-unit, 6.15.1, Dec 2026): that version reads
+    # name=/storages= only as POSITIONAL pairs (the --name= form was silently dropped, so the
+    # job got the domain as its name) and tests --quiet in its own args, which wp-cli has
+    # already consumed as the global flag — the Success line carrying the id was suppressed
+    # and only a plugin [info] line came back. Commands without a synopsis accept both forms,
+    # so whichever a version reads, it gets; without --quiet every version prints the id in
+    # its "Job ID …" Success line.
+    out="$(_prod_wp "$1" "$2" wpstg backupCreate "name=$3" storages=local-storage --name="$3" --storages=local-storage </dev/null 2>&1 | tr -d '\r' || true)"
   fi
-  # The job id is "<name>_<uniqid>"; fall back to any bare token line should that change.
+  # The job id is "<name>_<uniqid>" — but a version that ignores the name uses the domain
+  # instead, so the Success line is matched for ANY id; then any bare token line.
   id="$(printf '%s\n' "$out" | grep -E "^${3}_[A-Za-z0-9._-]+\$" | tail -1 || true)"
-  [ -n "$id" ] || id="$(printf '%s\n' "$out" | grep -oE "Job ID ${3}_[A-Za-z0-9._-]+" | sed 's/^Job ID //' | tail -1 || true)"
+  [ -n "$id" ] || id="$(printf '%s\n' "$out" | grep -oE "Job ID [A-Za-z0-9._-]+" | sed 's/^Job ID //' | tail -1 || true)"
   [ -n "$id" ] || id="$(printf '%s\n' "$out" | grep -E '^[A-Za-z0-9._-]+$' | grep -vxE 'Success|Warning|Error' | tail -1 || true)"
   id="${id%.}"                                     # a sentence-final dot is not part of it
   if [ -z "$id" ]; then
     # Show WP Staging's answer, not a plugin's PHP notice (Greyd's textdomain notice used to
     # be the only thing shown, which looked like the cause).
-    log_error "  WP Staging did not start a backup: $(printf '%s\n' "$out" | grep -vE '^[[:space:]]*$|^(PHP )?(Notice|Warning|Deprecated|Strict Standards):' | grep -m1 . || echo 'no answer from wp-cli (only PHP notices)')"
+    log_error "  WP Staging did not start a backup: $(printf '%s\n' "$out" | grep -vE '^[[:space:]]*$|^(PHP )?(Notice|Warning|Deprecated|Strict Standards):|^\[info\]' | grep -m1 . || echo 'no answer from wp-cli (only PHP notices)')"
     return 1
   fi
   printf '%s' "$id"
@@ -266,13 +277,18 @@ _wpstg_wait() { # ssh_target wp_root job_id
   _WPSTG_ID=""
   start="$(date +%s)"; last_change="$start"
   while :; do
-    rc=0; out="$(_prod_wp "$t" "$root" wpstg "$status_cmd" "$job" </dev/null 2>&1 | tr -d '\r')" || rc=$?
+    # Exit status straight from _prod_wp — through a pipe it depends on pipefail.
+    rc=0; out="$(_prod_wp "$t" "$root" wpstg "$status_cmd" "$job" </dev/null 2>&1)" || rc=$?
+    out="$(printf '%s\n' "$out" | tr -d '\r')"
     if printf '%s\n' "$out" | grep -qiE 'job (failed|was cancelled)'; then
       log_error "  WP Staging backup FAILED on the server: $(printf '%s\n' "$out" | grep -m1 -iE 'job (failed|was cancelled)')"
       printf '%s\n' "$out" | grep -E '"message"' | tail -3 | sed 's/^ */    /' >&2 || true
       return 1
     fi
-    if printf '%s\n' "$out" | grep -qE '"isRunning": *false' && printf '%s\n' "$out" | grep -qE "$done_re"; then
+    # 6.15.1 prints the latest action's DTO, and an intermediate step that has ended says
+    # "isRunning": false too — "still being processed" next to it means NOT done.
+    if printf '%s\n' "$out" | grep -qE '"isRunning": *false' && printf '%s\n' "$out" | grep -qE "$done_re" \
+      && ! printf '%s\n' "$out" | grep -qi 'still being processed'; then
       if [ "$(_wpstg_json_field "$out" isGlitchInBackup)" = true ]; then
         log_error "  WP Staging flagged the backup as faulty: $(_wpstg_json_field "$out" glitchReason)"
         return 1
@@ -281,7 +297,12 @@ _wpstg_wait() { # ssh_target wp_root job_id
       [[ "$_WPSTG_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { log_error "  WP Staging finished but reported no backup id"; _WPSTG_ID=""; return 1; }
       return 0
     fi
-    if [ "$rc" != 0 ] && ! printf '%s\n' "$out" | grep -qiE 'still being processed|not started yet'; then
+    # "Could not find any DTO associated to latest Action" (6.15.1, exit 1) = the newest
+    # queue row is mid-chunk and has no result yet. On a slow host every chunk uses its whole
+    # time slice, so nearly EVERY poll gets it: solid-unit's apply gave up after five of them
+    # while the backup ran on to completion. It means running; the queue check below still
+    # catches a real failure.
+    if [ "$rc" != 0 ] && ! printf '%s\n' "$out" | grep -qiE 'still being processed|not started yet|Could not find any DTO associated to latest Action'; then
       errs=$((errs + 1))                               # SSH hiccup or a transient wp-cli error
       if [ "$errs" -ge 5 ]; then
         log_error "  lost track of the WP Staging backup: $(printf '%s\n' "$out" | grep -m1 . || echo 'no answer')"
