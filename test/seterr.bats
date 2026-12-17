@@ -438,3 +438,15 @@ out="$(_report_runs ghost applies)"; [ -z "$out" ]'
   [ "$status" -eq 0 ]
   [[ "$output" == *__REACHED__* ]]
 }
+
+@test "_backup_failure_hint: 255 = lost SSH connection, else the /tmp hint; never aborts" {
+  strict '
+    source "$REPO/lib/cmd_backup.sh"
+    _backup_failure_hint ksk 255 2>&1 | grep -q "SSH connection was lost" || exit 91
+    _backup_failure_hint ksk 255 2>&1 | grep -q "remote_tmp" && exit 92
+    _backup_failure_hint ksk 1 2>&1 | grep -q "clients.ksk.remote_tmp" || exit 93
+    _backup_failure_hint ksk 1
+  '
+  [ "$status" -eq 0 ]
+  [[ "$output" == *__REACHED__* ]]
+}

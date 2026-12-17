@@ -890,9 +890,17 @@ wpsite_ssh() {
   local target="$1"; shift
   local port_opt=()
   [ -n "${_WPSITE_SSH_PORT:-}" ] && [ "$_WPSITE_SSH_PORT" != 22 ] && port_opt=(-p "$_WPSITE_SSH_PORT")
+  # ServerAlive: some hosts/firewalls cut an SSH connection after ~5 min WITHOUT
+  # traffic (ksk/Mittwald: measured, idle session dropped at 300 s, rc 255). backup's
+  # remote `tar -czf` of a 10 GB wp-content prints nothing for longer than that, so the
+  # session died silently mid-archive. A keepalive every 30 s keeps it up; 6 misses
+  # (3 min) still detects a genuinely dead link. Set on the mux master, so it also
+  # covers every call multiplexed over it.
   ssh -o ControlMaster=auto \
       -o ControlPath="$WPSITE_SSH_CONTROL_DIR/%C" \
       -o ControlPersist=120 \
+      -o ServerAliveInterval=30 \
+      -o ServerAliveCountMax=6 \
       ${port_opt[@]+"${port_opt[@]}"} \
       "$target" "$@"
 }

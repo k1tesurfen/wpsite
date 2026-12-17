@@ -160,6 +160,26 @@ _backup_remote_script() {
 REMOTE_EOF
 }
 
+# Explain a failed remote backup by ssh's exit status. 255 = the SSH CONNECTION failed
+# (ssh's own code; the remote script never exits 255): a dropped link mid-run leaves no
+# error output at all — ksk's 10 GB wp-content archive ran silent past the host's ~5 min
+# idle cut, which used to be misreported as a full /tmp. Anything else came from the
+# remote script, whose own error is in the streamed output above.
+_backup_failure_hint() { # client rc
+  if [ "$2" -eq 255 ]; then
+    log_error "$1: remote backup failed — the SSH connection was lost (exit 255)."
+    log_warn  "  The server or a firewall dropped the link mid-run; the backup steps themselves printed no error."
+    log_warn  "  Check your network and retry. If it keeps happening at the same step (a long, silent"
+    log_warn  "  step like archiving a large wp-content), the host may cut connections after a time limit."
+  else
+    log_error "$1: remote backup failed (exit $2, see output above)."
+    log_warn  "  If the output shows a disk/space error, the host's /tmp is likely too small:"
+    log_warn  "  set clients.$1.remote_tmp to a path on your webspace (e.g. ~/.wpsite_tmp) and retry."
+    log_warn  "  If the output just stops without an error, the remote process was likely killed by the host."
+  fi
+  return 0
+}
+
 # The remote staging dir for backups: clients.<c>.remote_tmp (wpsite's registry), default
 # /tmp. Shared hosts (Strato et al.) cap /tmp far below the webspace quota — point it at
 # e.g. ~/.wpsite_tmp instead. A leading ~ is resolved on the REMOTE (no eval); the result
@@ -224,14 +244,14 @@ _backup_one_client() { # client full_flag persist_flag
   # The remote script is piped to `bash -s` over stdin — no embedding in a command
   # argument (its quotes/heredocs stay safe), no tmux. Output streams live.
   log_info "Running remote backup (streaming output)..."
-  if ! {
+  local rb_rc=0
+  {
     printf 'WP_ROOT=%q\nREMOTE_TMP=%q\nFULL_BACKUP=%q\nBACKUP_MODE=%q\nSWEEP_BASE=%q\nSWEEP_PREFIX=%q\nWPSITE_WP_PHAR=%q\nWPSITE_WP_PHP=%q\nexport WP_ROOT REMOTE_TMP FULL_BACKUP BACKUP_MODE SWEEP_BASE SWEEP_PREFIX WPSITE_WP_PHAR WPSITE_WP_PHP\n' \
       "$wp_root" "$remote_tmp" "$full_flag" "$mode" "$sweep_base" "wpsite_${client}_" "$wp_phar" "$wp_php"
     _backup_remote_script
-  } | wpsite_ssh "$ssh_target" bash -s; then
-    log_error "$client: remote backup failed (see output above)."
-    log_warn  "  If this looks like a disk/space error, the host's /tmp is likely too small."
-    log_warn  "  Set clients.$client.remote_tmp to a path on your webspace (e.g. ~/.wpsite_tmp) and retry."
+  } | wpsite_ssh "$ssh_target" bash -s || rb_rc=$?
+  if [ "$rb_rc" -ne 0 ]; then
+    _backup_failure_hint "$client" "$rb_rc"
     wpsite_ssh "$ssh_target" "rm -rf '$remote_tmp'" 2>/dev/null || true
     return 1
   fi
