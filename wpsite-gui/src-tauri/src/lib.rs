@@ -132,6 +132,35 @@ fn check_prerequisites() -> Vec<Prerequisite> {
 struct ClientEntry {
     name: String,
     registered: bool,
+    team_name: String,     // the team's name for this server ("" = private / unknown)
+    customer_id: String,   // "" = no customer (or a mandos that doesn't know customers)
+    customer: String,      // the customer's name as shown on this Mac
+    customer_team: String, // … and in the team
+}
+
+impl ClientEntry {
+    fn new(name: String, registered: bool) -> Self {
+        ClientEntry { name, registered, team_name: String::new(), customer_id: String::new(), customer: String::new(), customer_team: String::new() }
+    }
+}
+
+// Fills in names and customers from `mandos client list --servers` (six tab-separated
+// columns: id, local name, team name, customer id, customer shown, customer's team name;
+// empty where they don't apply). A mandos up to 0.5.1 prints bare names instead — lines
+// without six columns are dropped, and the sidebar is the plain list it was.
+fn add_customers(entries: &mut [ClientEntry], servers: &str) {
+    for line in servers.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 6 {
+            continue;
+        }
+        if let Some(e) = entries.iter_mut().find(|e| e.name == f[1]) {
+            e.team_name = f[2].to_string();
+            e.customer_id = f[3].to_string();
+            e.customer = f[4].to_string();
+            e.customer_team = f[5].to_string();
+        }
+    }
 }
 
 #[tauri::command]
@@ -146,7 +175,7 @@ fn get_clients() -> Result<Vec<ClientEntry>, String> {
         .output();
     let mut entries: Vec<ClientEntry> = parse_name_lines(output)?
         .into_iter()
-        .map(|name| ClientEntry { name, registered: true })
+        .map(|name| ClientEntry::new(name, true))
         .collect();
 
     // Plus the clients mandos has access to that aren't in wpsite yet (the registries are
@@ -159,8 +188,19 @@ fn get_clients() -> Result<Vec<ClientEntry>, String> {
     if let Ok(extra) = parse_name_lines(unregistered) {
         for n in extra {
             if !entries.iter().any(|e| e.name == n) {
-                entries.push(ClientEntry { name: n, registered: false });
+                entries.push(ClientEntry::new(n, false));
             }
+        }
+    }
+
+    // Which customer each server belongs to. Best-effort: without it, no groups.
+    if let Ok(o) = Command::new("/usr/local/bin/mandos")
+        .args(["client", "list", "--servers"])
+        .env("PATH", AUG_PATH)
+        .output()
+    {
+        if o.status.success() {
+            add_customers(&mut entries, &String::from_utf8_lossy(&o.stdout));
         }
     }
     Ok(entries)
@@ -631,4 +671,25 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![get_clients, get_client_info, get_orphans, get_dev_sites, get_backups, get_redirects, get_site_statuses, run_wpsite_command, prefetch_if_needed, get_setup_status, check_prerequisites, check_update, install_update])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn customers_from_mandos() {
+        let mut e = vec![ClientEntry::new("web".into(), true), ClientEntry::new("privat".into(), false)];
+        add_customers(&mut e, "id1\tweb\tksk-2026\tc1\tSparkasse\tksk\nid2\tprivat\t\t\t\t\n");
+        assert_eq!((e[0].team_name.as_str(), e[0].customer_id.as_str()), ("ksk-2026", "c1"));
+        assert_eq!((e[0].customer.as_str(), e[0].customer_team.as_str()), ("Sparkasse", "ksk"));
+        assert!(e[1].customer_id.is_empty() && e[1].team_name.is_empty());
+    }
+
+    #[test]
+    fn old_mandos_means_no_groups() {
+        let mut e = vec![ClientEntry::new("web".into(), true)];
+        add_customers(&mut e, "web\nksk\n");
+        assert!(e[0].customer_id.is_empty());
+    }
 }

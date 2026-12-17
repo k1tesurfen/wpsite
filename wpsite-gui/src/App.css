@@ -1426,3 +1426,11 @@ input[type="radio"]:focus-visible { outline: 2px solid var(--color-main); outlin
   word-break: break-word;
   user-select: text;
 }
+
+/* ---- Customers with several servers; the team's name next to one's own ---- */
+.nav-sub { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 400; line-height: 1.2; opacity: 0.65; }
+.customer-name { padding: 8px 18px 4px; font-size: 13px; font-weight: 600; color: var(--text-on-dark); }
+.server-list { list-style: none; margin: 0 0 6px 18px; padding-left: 6px; border-left: 1px solid rgba(255, 255, 255, 0.14); }
+.server-list .nav-item { padding: 8px 14px; }
+.orig-name { font-size: 12px; font-weight: 500; opacity: 0.65; white-space: nowrap; }
+.hero-customer { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; font-size: 13px; color: var(--text-on-dark-muted); }

@@ -18,7 +18,24 @@ import "./App.css";
 interface ClientEntry {
   name: string;
   registered: boolean; // false = mandos has access, wpsite doesn't know it yet
+  team_name: string;     // the team's name for this server ("" = private / unknown)
+  customer_id: string;   // "" = no customer
+  customer: string;      // the customer's name as shown here
+  customer_team: string; // … and in the team
 }
+
+// The sidebar's clients by customer, each group where its first server is. Only a
+// customer with several servers gets a heading of its own.
+function byCustomer(clients: ClientEntry[]): ClientEntry[][] {
+  const groups: ClientEntry[][] = [];
+  for (const c of clients) {
+    const g = c.customer_id ? groups.find((g) => g[0].customer_id === c.customer_id) : undefined;
+    if (g) g.push(c); else groups.push([c]);
+  }
+  return groups;
+}
+// Small next to a name: what else it is called (customer, the team's name).
+const otherNames = (name: string, others: string[]) => [...new Set(others.filter((o) => o && o !== name))].join(" · ");
 
 interface SiteStatus {
   name: string;
@@ -381,7 +398,7 @@ function App() {
     : s.state === "running" ? <span className="state-badge on">läuft</span>
     : <span className="state-badge stopped">gestoppt</span>;
 
-  const siteItem = (name: string, dev: boolean, extraClass = "", tip?: string) => {
+  const siteItem = (name: string, dev: boolean, extraClass = "", tip?: string, sub = "") => {
     const s = statusOf(name);
     const active = selected === name && (dev ? view === "dev" : view !== "dev" && view !== "new" && view !== "system" && view !== "orphans");
     const iconName = dev ? (s ? "science" : "science_line") : (s ? "folder" : "folder_line");
@@ -390,7 +407,7 @@ function App() {
         <button className={`nav-item ${active ? "active" : ""} ${extraClass}`} onClick={() => (dev ? selectDev(name) : selectClient(name))}
           title={tip || (s ? (s.state === "running" ? "Lokale Kopie läuft" : "Lokale Kopie gestoppt") : "Noch keine lokale Kopie")}>
           <span className="client-icon"><Icon name={iconName} /></span>
-          <span className="client-name">{name}</span>
+          <span className="client-name">{name}{sub && <span className="nav-sub">{sub}</span>}</span>
           {runningTarget === name
             ? <span className="nav-spinner spinner" title="Befehl läuft" />
             : s?.state === "running" && (
@@ -479,8 +496,18 @@ function App() {
               <div className="client-well-scroll">
                 <div className="group-heading">Kunden</div>
                 <ul className="nav-list">
-                  {clients.map((c) => siteItem(c.name, false, c.registered ? "" : "unregistered",
-                    c.registered ? undefined : "In mandos, aber noch nicht in wpsite – „Server testen“ nimmt ihn auf"))}
+                  {byCustomer(clients).map((g) => {
+                    const item = (c: ClientEntry, sub: string) => siteItem(c.name, false, c.registered ? "" : "unregistered",
+                      c.registered ? undefined : "In mandos, aber noch nicht in wpsite – „Server testen“ nimmt ihn auf", sub);
+                    const c = g[0];
+                    if (g.length === 1) return item(c, otherNames(c.name, [c.customer, c.team_name]));
+                    return (
+                      <li key={`g:${c.customer_id}`} className="customer-group">
+                        <div className="customer-name">{c.customer}{c.customer_team !== c.customer && <span className="nav-sub">{c.customer_team}</span>}</div>
+                        <ul className="server-list">{g.map((s) => item(s, otherNames(s.name, [s.team_name])))}</ul>
+                      </li>
+                    );
+                  })}
                   {clients.length === 0 && !error && <li className="empty-state">Keine Kunden – ist Google Drive verbunden?</li>}
                   {error && <li className="error-state" title={error}>Kundenliste konnte nicht geladen werden</li>}
                 </ul>
@@ -548,8 +575,14 @@ function App() {
               <div className="hero" data-tauri-drag-region>
                 <div className="hero-top" data-tauri-drag-region>
                   <div className="hero-id" data-tauri-drag-region>
+                    {entry && entry.customer && otherNames(selected, [entry.customer]) && (
+                      <div className="hero-customer">{entry.customer}{entry.customer_team !== entry.customer && <span className="orig-name">{entry.customer_team}</span>}</div>
+                    )}
                     <h2 className="hero-name" data-tauri-drag-region>
                       {selected}
+                      {entry?.team_name && entry.team_name !== selected && (
+                        <span className="orig-name" title={`Im Team heißt er „${entry.team_name}“ – dieser Name funktioniert überall weiter.`}>{entry.team_name}</span>
+                      )}
                       {stateBadge(st)}
                       {unregistered && <span className="state-badge new">noch nicht in wpsite</span>}
                     </h2>
