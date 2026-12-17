@@ -36,6 +36,7 @@ _client_list_cmd() { # verb map noun args...
   done
   [ -n "$client" ] || die "Usage: wpsite $verb <client> [<$noun> [--reason \"…\"] [--remove]]"
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
 
   if [ -z "$item" ]; then
@@ -72,7 +73,7 @@ cmd_manual() { _client_list_cmd manual "$WPSITE_MANUAL_MAP" item   "$@"; }
 _show_value() { # client key
   local d
   case "$2" in
-    ssh|wp_root|cloud_folder) client_get "$1" "$2" ;;
+    ssh|wp_root|cloud_folder|team_name) client_get "$1" "$2" ;;
     # The live domain: mandos's `domain` when set, else the newest backup's SOURCE_HOME.
     # Empty (never the id) when neither knows it — the GUI's client page reads this.
     domain)
@@ -90,11 +91,12 @@ cmd_show() {
   local client="${1:-}" key="${2:-}"
   [ -n "$client" ] || die "Usage: wpsite show <client> [<key>]"
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
   if [ -n "$key" ]; then _show_value "$client" "$key"; return 0; fi
 
   local k v
-  printf 'Client: %s\n' "$client"
+  printf 'Client: %s\n' "$(client_label "$client")"
   printf '\nAccess (mandos):\n'
   if access_has "$client"; then
     for k in ssh wp_root cloud_folder; do
@@ -107,7 +109,7 @@ cmd_show() {
   while IFS= read -r k; do
     case "$k" in ''|"$WPSITE_HOLD_MAP"|"$WPSITE_MANUAL_MAP") continue ;; esac
     printf '  %-14s %s\n' "$k" "$(wclient_get "$client" "$k" | tr '\n' ' ' | sed 's/ *$//')"
-  done < <(C="$client" _wq '(.clients[strenv(C)] // {}) | keys | .[]')
+  done < <(C="$(_wkey "$client")" _wq '(.clients[strenv(C)] // {}) | keys | .[]')
   local map title
   for map in "$WPSITE_HOLD_MAP" "$WPSITE_MANUAL_MAP"; do
     title="Held (never auto-updated)"; [ "$map" = "$WPSITE_MANUAL_MAP" ] && title="Manual updates (reminders)"

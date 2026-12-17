@@ -44,6 +44,7 @@ cmd_clone() {
   [ -n "$source" ]  || die "$usage"
   [ -n "$devname" ] || die "$usage"
 
+  source="$(client_resolve "$source")" || exit 1
   _valid_site_name "$devname" || die "Invalid dev site name '$devname' (use lowercase letters, digits, hyphens)."
   if _name_taken "$devname"; then die "'$devname' already exists as a $(target_kind "$devname" | grep . || echo "mandos client"). Choose another name."; fi
 

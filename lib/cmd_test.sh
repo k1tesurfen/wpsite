@@ -10,6 +10,7 @@ cmd_test() {
   local client="${1:-}" new_client=0
   [ -n "$client" ] || die "Specify a <client> to test remote readiness."
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   if ! wclient_has "$client"; then
     access_has "$client" || die "Client '$client' not found (neither in wpsite nor in mandos)."
     new_client=1                          # require_access below refuses non-WordPress clients
@@ -23,7 +24,7 @@ cmd_test() {
   ssh_target="$(client_get "$client" ssh)"
   wp_root="$(client_get "$client" wp_root)"
 
-  log_info "Testing remote readiness for '$client'..."
+  log_info "Testing remote readiness for '$(client_label "$client")'..."
   log_info "Remote target: $ssh_target"
   log_info "Remote WP root: $wp_root"
   echo
@@ -124,7 +125,7 @@ cmd_test() {
   if [ "$fail" = "0" ]; then
     log_ok "Remote server '$client' is 100% READY for backup and apply operations!"
     if [ "$new_client" = 1 ]; then
-      wclient_register "$client"
+      wclient_register_new "$client" || die "'$client' passed the test but could not be registered (see above)."
       log_ok "Registered '$client' in wpsite ($(wpsite_team_file)). Next: wpsite backup $client"
     fi
     return 0

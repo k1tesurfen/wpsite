@@ -63,6 +63,7 @@ cmd_report() {
     esac
   done
   [ -n "$client" ] || { _report_usage; return 1; }
+  client="$(client_resolve "$client")" || exit 1
 
   local runs; runs="$(_report_runs "$client" "$kind")"
   if [ "$list" = 1 ]; then

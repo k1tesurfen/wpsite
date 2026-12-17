@@ -19,16 +19,18 @@ cmd_forget() {
   done
 
   config_require_registry
+  name="$(client_resolve "$name")" || exit 1
   [ -n "$name" ] || die "Usage: wpsite forget <client> [--purge] [--yes]"
   if config_has_dev "$name"; then die "'$name' is a dev site — remove it with: wpsite destroy $name"; fi
   require_client "$name"
 
-  local docker_dir project base
+  local docker_dir stack project base
   docker_dir="$(client_docker_dir "$name")"
-  project="wpsite_${name}"
+  stack="$(target_stack "$name")"
+  project="wpsite_${stack}"
   base="$(client_real_base "$name")"
 
-  log_warn "About to forget client '$name' in wpsite:"
+  log_warn "About to forget client '$(client_label "$name")' in wpsite:"
   log_warn "  • its entry in $(wpsite_team_file) (hold list, settings, …)"
   log_warn "  • its containers + DB volume + $docker_dir"
   if [ "$purge" = 1 ]; then
@@ -64,9 +66,9 @@ cmd_forget() {
     log_info "Tearing down containers for '$name'..."
     _compose_down "$project" "$docker_dir"
     rm -rf "$docker_dir"
-    _proxy_remove_route "$name"
+    _proxy_remove_route "$stack"
   else
-    log_warn "docker not found — skipping teardown (remove 'wp_${name}_*' containers manually)."
+    log_warn "docker not found — skipping teardown (remove 'wp_${stack}_*' containers manually)."
   fi
 
   wclient_forget "$name"

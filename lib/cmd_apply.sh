@@ -13,11 +13,11 @@
 
 # Typed-name confirmation, read from the terminal (works even if stdin is piped).
 # Returns 0 only if the user types the exact client name.
-_confirm_prod() { # client
-  printf 'Type the client name (%s) to proceed: ' "$1" >&2
+_confirm_prod() { # client — its own or the team's name both confirm
+  printf 'Type the client name (%s) to proceed: ' "$(client_label "$1")" >&2
   local ans=""
   read -r ans 2>/dev/null < /dev/tty || read -r ans 2>/dev/null || ans=""
-  [ "$ans" = "$1" ]
+  [ -n "$ans" ] && { [ "$ans" = "$1" ] || [ "$ans" = "$(client_team_name "$1")" ]; }
 }
 
 # Run a wp-cli command on the production server over SSH (in the WP root).
@@ -694,8 +694,12 @@ cmd_apply() {
     esac
   done
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
   require_access "$client"
+  log_info "Production server: $(client_label "$client")"
+  # The restore point (and, with --no-wpstg, the backup) goes to the Drive.
+  cloud_guard "$client" || die "Not applying to '$client' — fix its Drive backup folder first (see above)."
 
   local ssh_target wp_root
   ssh_target="$(client_get "$client" ssh)"
@@ -734,7 +738,7 @@ cmd_apply() {
   fi
 
   # Hard confirmation: type the client name. No --yes bypass.
-  log_warn "This UPGRADES PRODUCTION for '$client' ($ssh_target:$wp_root)."
+  log_warn "This UPGRADES PRODUCTION for '$(client_label "$client")' ($ssh_target:$wp_root)."
   log_warn "It is irreversible."
   if [ "$wpstg" = 1 ]; then
     log_warn "First a WP Staging backup (the rollback point): EVERY existing .wpstg on the server is deleted, one new one is kept."

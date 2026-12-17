@@ -119,7 +119,9 @@ cmd_prune() {
   # Single-backup form: wpsite prune <client> <backup-id>
   if [ -n "$target_id" ]; then
     [ "$all" = 1 ] && die "Specify a single <client> with a <backup-id>, not --all."
+    client="$(client_resolve "$client")" || exit 1
     require_client "$client"
+    cloud_guard "$client" || die "Nothing deleted."
     _prune_single "$client" "$target_id" "$dry" "$yes"
     return
   fi
@@ -134,7 +136,9 @@ cmd_prune() {
     while IFS= read -r c; do [ -n "$c" ] && clients+=("$c"); done < <(config_clients)
   else
     [ -n "$client" ] || die "Specify a <client>, a <client> <backup-id>, or --all."
+    client="$(client_resolve "$client")" || exit 1
     require_client "$client"
+    cloud_guard "$client" || die "Nothing deleted."
     clients=("$client")
   fi
 
@@ -149,8 +153,9 @@ cmd_prune() {
   # Collect deletions across the target clients as "client|dir" entries. Skip any
   # client whose cloud is configured-but-unmounted: deleting locally only would be
   # undone by the next sync (cloud is the source of truth).
-  local del=() eff_keep
+  local del=() eff_keep refused=0
   for c in "${clients[@]}"; do
+    if ! cloud_guard "$c"; then refused=1; continue; fi      # (--all; a single client died above)
     if [ -n "$(client_cloud_dir "$c")" ] && ! cloud_available "$c"; then
       log_warn "$c: cloud configured but not mounted — skipping (would resurrect on next sync)."
       continue
@@ -163,7 +168,7 @@ cmd_prune() {
 
   if [ "${#del[@]}" -eq 0 ]; then
     log_ok "Nothing to prune."
-    return 0
+    return "$refused"
   fi
 
   # Preview.
@@ -198,4 +203,5 @@ cmd_prune() {
     if _do_delete_backup "$cc" "$(basename "$dd")" both; then removed=$(( removed + 1 )); else log_warn "Failed to delete $dd"; fi
   done
   log_ok "Deleted $removed backup(s), freed ~$(_human_kb "$total_kb")."
+  return "$refused"
 }

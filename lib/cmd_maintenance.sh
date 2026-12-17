@@ -27,6 +27,7 @@ cmd_maintenance() {
   action="${action:-status}"
 
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
   require_access "$client"
 
@@ -37,7 +38,7 @@ cmd_maintenance() {
   _remote_wp_prepare "$client"     # the status check reads `home` via _prod_wp
 
   if [ "$action" = off ]; then
-    log_info "Lifting maintenance on '$client' ($t:$root)..."
+    log_info "Lifting maintenance on '$(client_label "$client")' ($t:$root)..."
     _prod_maintenance_off "$t" "$root" \
       || die "Could not remove the lock files — do it by hand: $(_maintenance_manual_cmd "$t" "$root")"
     log_ok "Maintenance lock removed."

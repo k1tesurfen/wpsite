@@ -201,6 +201,8 @@ _backup_one_client() { # client full_flag persist_flag
 
   access_has "$client" || { log_error "$client: no production access in mandos (mandos client add $client)"; return 1; }
   is_wordpress_client "$client" || { log_error "$client: not a WordPress client (no wp_root in mandos) — skipped"; return 1; }
+  cloud_guard "$client" || { log_error "$client: not backed up (see above)"; return 1; }
+  client_link "$client"        # a first backup must land in the id folder, not a real clients/<name>
   _ssh_use_client "$client"
   local ssh_target wp_root
   ssh_target="$(client_get "$client" ssh)"
@@ -225,7 +227,7 @@ _backup_one_client() { # client full_flag persist_flag
   dest="$(client_backup_dir "$client")/$folder"
   [ "$full" = "1" ] && { mode="full"; full_flag="1"; }
 
-  log_info "Client:       $client"
+  log_info "Client:       $(client_label "$client")"
   log_info "Remote:       $ssh_target:$wp_root"
   log_info "Local backup: $dest"
   log_info "Mode:         $mode$([ "$mode" = full ] && echo ' (real media, larger)' || echo ' (media → placeholders)')"
@@ -276,6 +278,14 @@ _backup_one_client() { # client full_flag persist_flag
   wpsite_ssh "$ssh_target" "rm -rf '$remote_tmp'" 2>/dev/null || true   # explicit cleanup
   log_ok "Backup saved to $dest"
 
+  # The ONE place (besides a passing `wpsite test`) a client joins wpsite: an ID mandos knows
+  # but wpsite doesn't is registered after its first successful backup — BEFORE the push, so
+  # this backup already lands in the server's own folder.
+  if ! wclient_has "$client"; then
+    wclient_register_new "$client" || { log_error "$client: the backup is saved locally, but the client could not be registered in wpsite (see above)"; return 1; }
+    log_ok "Registered '$client' in wpsite ($(wpsite_team_file))."
+  fi
+
   # Cloud: push this backup up, then enforce rolling retention. Both are warn-only
   # — a cloud hiccup must never turn a good local backup into a reported failure.
   _backup_post_cloud "$client" "$folder"
@@ -292,6 +302,8 @@ _backup_one_client() { # client full_flag persist_flag
 #   • only when this backup's live domain differs from that pin;
 #   • only when <cloud_base>/<new-domain> ALREADY exists as a project folder.
 # A detected domain with no folder (the normal under-construction state) is left alone.
+# A customer with SEVERAL servers is never followed: the folder is the customer's, and one
+# server's new domain (a relaunch) must not move the others. An admin changes it by hand.
 _backup_track_domain() { # client folder
   local client="$1" folder="$2" meta domain cbase current
   cbase="$(config_cloud_base)"; [ -n "$cbase" ] || return 0
@@ -305,6 +317,11 @@ _backup_track_domain() { # client folder
   [ -n "$domain" ] || return 0
   [ "$domain" = "$current" ] && return 0            # already tracking it
   [ -d "$cbase/$domain" ] || return 0               # new domain has no folder → leave the pin (still under construction)
+  if [ "$(client_sibling_count "$client")" -gt 1 ]; then
+    log_warn "  the site now runs on $domain, but its customer has several servers — the project folder stays $current."
+    log_warn "  If the customer moves there: an admin changes the folder in mandos, and the server folders in $current/$WPSITE_CLOUD_BACKUP_SUBDIR move along by hand."
+    return 0
+  fi
   # The site now lives on a domain with its own project folder — follow it. mandos does
   # it (`mandos cloud follow`, newer than 0.5.0): for a team client in the TEAM file, so the next
   # import doesn't undo it — a local `client set` alone would flip back at every sync.
@@ -315,6 +332,7 @@ _backup_track_domain() { # client folder
   elif _client_file >/dev/null && client_set "$client" cloud_folder "$domain"; then
     log_ok "  domain change detected → cloud_folder remapped on this Mac only: $current → $domain"
   fi
+  _WPSITE_CLOUD_MAP=""
   return 0
 }
 
@@ -335,8 +353,8 @@ _backup_post_cloud() { # client folder
     # Drive IS mounted but the project folder doesn't exist — typically a *.wird.cool
     # site whose backups belong under the FINAL client-domain folder in LIVE_WEB.
     log_warn "  cloud skipped — project folder not found in Drive:"
-    log_warn "    $(dirname "$cdir")"
-    log_warn "  Point it at the right LIVE_WEB folder: wpsite client edit $client --cloud-folder <name>"
+    log_warn "    $(client_project_dir "$client")"
+    log_warn "  Point it at the right LIVE_WEB folder: mandos client edit $client"
   else
     log_warn "  cloud not mounted — local only (run 'wpsite backup sync' when back online)."
   fi
@@ -393,8 +411,10 @@ cmd_backup() {
     [ "$all" = 0 ] || die "--wpstg backs up one client at a time (no --all)."
     [ "$media_flag" = 0 ] && [ "$persist" = 0 ] || die "--wpstg makes a WP Staging backup — --light/--full/--persist don't apply."
     [ -n "$client" ] || die "Usage: wpsite backup <client> --wpstg"
+    client="$(client_resolve "$client")" || exit 1
     require_client "$client"
     require_access "$client"
+    cloud_guard "$client" || die "$client: no WP Staging backup made."
     ssh_setup_mux
     trap _backup_cleanup EXIT
     _remote_wp_prepare "$client"
@@ -407,19 +427,17 @@ cmd_backup() {
   fi
 
   # Determine the target client list (sequential — one remote server at a time).
-  local clients=() c new_client=0
+  local clients=() c
   if [ "$all" = 1 ]; then
     [ -z "$client" ] || die "Use either a <client> or --all, not both."
     while IFS= read -r c; do [ -n "$c" ] && clients+=("$c"); done < <(config_clients)
     [ "${#clients[@]}" -gt 0 ] || die "No clients configured."
   else
     [ -n "$client" ] || die "Specify a <client>, or --all to back up every client."
-    # The ONE place a client joins wpsite: an ID mandos knows but wpsite doesn't is
-    # registered after its first successful backup (registries are not linked).
+    client="$(client_resolve "$client")" || exit 1
     if ! wclient_has "$client"; then
       access_has "$client" || die "Client '$client' not found (neither in wpsite nor in mandos)."
       is_wordpress_client "$client" || die "'$client' is not a WordPress client (no wp_root in mandos) — wpsite doesn't manage it."
-      new_client=1
       log_info "'$client' is new in wpsite — it is registered once this first backup succeeds."
     fi
     clients=("$client")
@@ -446,8 +464,9 @@ cmd_backup() {
     return 1
   fi
   [ "$total" -gt 1 ] && log_ok "Backed up all $ok client(s)."
-  if [ "$new_client" = 1 ]; then
-    wclient_register "$client"
+  # (_backup_one_client registers a new client itself, before its first push.)
+  if [ "$all" = 0 ] && ! wclient_has "$client"; then
+    wclient_register_new "$client" || return 1
     log_ok "Registered '$client' in wpsite ($(wpsite_team_file))."
   fi
   return 0
@@ -472,6 +491,7 @@ _cmd_backup_sync() {
 
   if [ -n "$client" ]; then
     [ "$all" = 1 ] && die "Use either a <client> or --all, not both."
+    client="$(client_resolve "$client")" || exit 1
     require_client "$client"
     _cloud_sync_client "$client" "$dry"
   else
@@ -495,7 +515,9 @@ _cmd_backup_persist() {
 
   config_require_registry
   [ -n "$client" ] && [ -n "$id" ] || die "Usage: wpsite backup persist <client> <backup-id> [--off]"
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
+  cloud_guard "$client" || die "Nothing renamed."
 
   local bd base oldid newid
   bd="$(client_backup_dir "$client")"

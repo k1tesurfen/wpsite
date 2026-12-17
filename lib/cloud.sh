@@ -149,15 +149,25 @@ _cloud_rename() { # client oldid newid
 }
 
 # Reconcile ONE client against its cloud dir (cloud = truth, with an upload branch
-# for backups born locally). dry=1 only prints the plan. Always returns 0 unless a
-# fatal config problem — individual transfer failures warn and continue.
+# for backups born locally). dry=1 only prints the plan. Returns 0 unless the client is
+# refused (shared backup folder, unfinished move) — individual transfer failures warn and
+# continue.
 _cloud_sync_client() { # client [dry]
   local client="$1" dry="${2:-0}"
+  cloud_guard "$client" || return 1
   if ! cloud_available "$client"; then
     log_warn "$client: cloud not configured/mounted — skipping."
     return 0
   fi
   local cd bd; cd="$(client_cloud_dir "$client")"; bd="$(client_backup_dir "$client")"
+  # The server's OWN folder is gone although backups were synced into it: somebody renamed or
+  # moved it on the Drive. Reading that as "every backup was deleted" would delete the local
+  # copies too, so stop instead.
+  if [ ! -d "$cd" ] && [ -s "$(_manifest_file "$client")" ] && [ -n "$(client_backup_folder "$client")" ]; then
+    log_error "$client: its backup folder is missing on the Drive: $cd"
+    log_error "  Nothing synced or deleted. Put the folder back (or rename it back) and run this again."
+    return 1
+  fi
   mkdir -p "$cd" 2>/dev/null || { log_warn "$client: cannot create cloud dir $cd"; return 0; }
   mkdir -p "$bd" 2>/dev/null || true
 

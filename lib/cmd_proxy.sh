@@ -45,25 +45,26 @@ _proxy_ensure() {
     || die "Could not start the proxy — is port 80 already taken? Check: lsof -nP -i :80"
 }
 
-# Write/remove a replica's route (Host(<host>) -> http://wp_<client>_app:80).
-_proxy_write_route() { # client local_host
-  local client="$1" host="$2" dyn; dyn="$(_proxy_dynamic_dir)"; mkdir -p "$dyn"
-  cat > "$dyn/$client.yml" <<EOF
+# Write/remove a replica's route (Host(<host>) -> http://wp_<stack>_app:80). <stack> is the
+# name the replica was built with (target_stack), not necessarily the client's name today.
+_proxy_write_route() { # stack local_host
+  local stack="$1" host="$2" dyn; dyn="$(_proxy_dynamic_dir)"; mkdir -p "$dyn"
+  cat > "$dyn/$stack.yml" <<EOF
 http:
   routers:
-    $client:
+    $stack:
       rule: "Host(\`$host\`)"
       entryPoints: [web]
-      service: $client
+      service: $stack
   services:
-    $client:
+    $stack:
       loadBalancer:
         servers:
-          - url: "http://wp_${client}_app:80"
+          - url: "http://wp_${stack}_app:80"
 EOF
 }
 
-_proxy_remove_route() { # client
+_proxy_remove_route() { # stack
   rm -f "$(_proxy_dynamic_dir)/${1:?}.yml"
 }
 
@@ -101,7 +102,7 @@ _proxy_status() {
   local c state host
   while IFS= read -r c; do
     [ -n "$c" ] || continue
-    state="$(docker inspect -f '{{.State.Status}}' "wp_${c}_app" 2>/dev/null || true)"
+    state="$(docker inspect -f '{{.State.Status}}' "wp_$(target_stack "$c")_app" 2>/dev/null || true)"
     if [ -z "$state" ]; then   # `wpsite stop` removes containers — built = compose file
       [ -f "$(target_docker_dir "$c" 2>/dev/null || true)/docker-compose.yml" ] || continue
       state="stopped"

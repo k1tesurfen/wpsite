@@ -27,7 +27,7 @@ cmd_status() {
   # columns right).
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    app_c="wp_${name}_app"
+    app_c="wp_$(target_stack "$name")_app"
     state="$(docker inspect -f '{{.State.Status}}' "$app_c" 2>/dev/null || true)"
     if [ -z "$state" ]; then
       [ -f "$(target_docker_dir "$name" 2>/dev/null || true)/docker-compose.yml" ] || continue

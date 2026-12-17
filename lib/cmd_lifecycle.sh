@@ -35,14 +35,16 @@ _site_release() { # project docker_dir
 cmd_start() {
   local client="${1:-}"
   config_require
+  client="$(client_resolve "$client")" || exit 1
   require_target "$client"
   require docker
 
-  local docker_dir project local_host app_c
+  local docker_dir stack project local_host app_c
   docker_dir="$(target_docker_dir "$client")"
-  project="wpsite_${client}"
+  stack="$(target_stack "$client")"          # the names it was BUILT with
+  project="wpsite_${stack}"
   local_host="$(target_local_host "$client")"
-  app_c="wp_${client}_app"
+  app_c="wp_${stack}_app"
 
   [ -f "$docker_dir/docker-compose.yml" ] \
     || die "Nothing built for '$client'. Build a client with 'wpsite build $client', or create a dev site with 'wpsite new'."
@@ -77,7 +79,7 @@ cmd_stop() {
     local c d project rc=0
     for c in $(config_all_targets); do
       d="$(target_docker_dir "$c")"
-      project="wpsite_${c}"
+      project="wpsite_$(target_stack "$c")"
       if [ -f "$d/docker-compose.yml" ]; then
         log_info "Stopping '$c' (data preserved)..."
         if _site_release "$project" "$d"; then
@@ -92,11 +94,12 @@ cmd_stop() {
     return 0
   fi
 
+  client="$(client_resolve "$client")" || exit 1
   require_target "$client"
 
   local docker_dir project
   docker_dir="$(target_docker_dir "$client")"
-  project="wpsite_${client}"
+  project="wpsite_$(target_stack "$client")"
 
   log_info "Stopping '$client' replica (data preserved)..."
   _site_release "$project" "$docker_dir" || die "Could not stop '$client' (see above)."

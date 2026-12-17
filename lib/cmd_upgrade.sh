@@ -839,10 +839,11 @@ cmd_upgrade() {
     esac
   done
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
   require docker
 
-  local app_c="wp_${client}_app"
+  local app_c; app_c="wp_$(target_stack "$client")_app"
   [ "$(docker inspect -f '{{.State.Running}}' "$app_c" 2>/dev/null)" = "true" ] \
     || die "Replica '$client' isn't running. Build it first: wpsite build $client"
   _ensure_wp_cli "$app_c" || die "wp-cli unavailable in $app_c."
@@ -851,7 +852,7 @@ cmd_upgrade() {
   stamp="$(date +%Y%m%d_%H%M%S)"
   dir="$(client_base "$client")/upgrades/$stamp"
   mkdir -p "$dir"
-  log_info "Upgrading '$client' (local replica). Report → $dir"
+  log_info "Upgrading '$(client_label "$client")' (local replica). Report → $dir"
 
   # --- Review setup: page list, fatal baseline, BEFORE screenshots ---
   local docker_dir fatal_baseline=0 specs=() shot_hosts="" dismiss=""

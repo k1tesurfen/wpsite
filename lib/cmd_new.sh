@@ -87,9 +87,10 @@ cmd_new() {
   dev_set "$name" wp_version "$wp"
   dev_set "$name" php "$php"
 
-  local docker_dir project db_c app_c
+  local docker_dir stack project db_c app_c
   docker_dir="$(dev_docker_dir "$name")"
-  project="wpsite_${name}"; db_c="wp_${name}_db"; app_c="wp_${name}_app"
+  stack="$(new_stack "$name")"
+  project="wpsite_${stack}"; db_c="wp_${stack}_db"; app_c="wp_${stack}_app"
 
   # Fresh working dir (tear down any leftover containers/volume of the same name).
   log_info "Preparing $docker_dir..."
@@ -117,7 +118,7 @@ cmd_new() {
 
   log_info "Starting containers..."
   _compose_up "$project" "$name"
-  _proxy_write_route "$name" "$host"
+  _proxy_write_route "$stack" "$host"
 
   # TCP readiness gate (see cmd_build for why -h127.0.0.1, not the socket).
   log_info "Waiting for database..."

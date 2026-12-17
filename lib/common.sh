@@ -343,6 +343,68 @@ client_id() { # name
   return 0
 }
 
+# --- names: local name, team name, customer (mandos with customers) --------------------
+# A server has up to three names: the LOCAL one (what this Mac's mandos calls it — folder
+# links, containers and every function below use it), the TEAM's original name, and, when
+# its customer has exactly one server, the customer's name. Every command accepts all of
+# them and translates once, right after parsing (client_resolve). Older mandos versions
+# know only the local name; then nothing is translated.
+
+# Every server mandos knows, one per line:
+#   id<TAB>local name<TAB>team name<TAB>customer id<TAB>customer name<TAB>customer's team name
+# (empty columns allowed — read it with awk -F'\t', never `read`). Empty when mandos is
+# missing or too old (0.5.1 ignores the flag and prints bare names: no tabs → dropped).
+client_servers() {
+  MANDOS_NO_SYNC=1 _mandos client list --servers 2>/dev/null | awk -F'\t' 'NF >= 6' || true
+}
+
+# The typed name → this Mac's local name. Order: local name, dev site, team name,
+# customer name — an exact match here always wins over a translated one. A customer with
+# several servers is never guessed: lists them on stderr, returns 1. Anything unknown is
+# printed unchanged (the caller's own check then says what's wrong).
+client_resolve() { # typed
+  local typed="$1" id name rows
+  if [ -z "$typed" ] || ! have "$MANDOS_BIN"; then printf '%s' "$typed"; return 0; fi
+  id="$(client_id "$typed")"
+  name="$([ -n "$id" ] && _mandos client name "$id" 2>/dev/null || true)"
+  if [ "$name" = "$typed" ] || { [ -f "$WPSITE_CONFIG" ] && config_has_dev "$typed"; }; then
+    printf '%s' "$typed"; return 0
+  fi
+  if [ -n "$name" ]; then printf '%s' "$name"; return 0; fi
+  if [ -z "$id" ]; then
+    rows="$(client_servers | N="$typed" awk -F'\t' 'BEGIN { n = tolower(ENVIRON["N"]) }
+      tolower($5) == n || tolower($6) == n { print "  " $2 ($3 != "" && $3 != $2 ? " (" $3 ")" : "") }')"
+    if [ "$(printf '%s\n' "$rows" | grep -c .)" -gt 1 ]; then
+      log_error "'$typed' is a customer with several servers — name one of them:"
+      printf '%s\n' "$rows" >&2
+      return 1
+    fi
+  fi
+  printf '%s' "$typed"
+}
+
+# The team's original name of a client ("" for a private one, or with an older mandos).
+client_team_name() { client_get "$1" team_name; }
+
+# The name shared things are called by (replica address, backup folder): the team's name,
+# else the local one.
+client_shared_name() { local t; t="$(client_team_name "$1")"; printf '%s' "${t:-$1}"; }
+
+# For people: "sparkasse-web (ksk-2026)" when renamed here, else just the name.
+client_label() { # name
+  local t; t="$(client_team_name "$1")"
+  if [ -n "$t" ] && [ "$t" != "$1" ]; then printf '%s (%s)' "$1" "$t"; else printf '%s' "$1"; fi
+}
+
+# How many servers this client's customer has (1 when mandos knows no customer).
+client_sibling_count() { # name
+  local n
+  n="$(client_servers | N="$1" awk -F'\t' '{ c[NR] = $4 } $2 == ENVIRON["N"] { mine = $4 }
+    END { if (mine != "") for (i in c) if (c[i] == mine) n++; print n + 0 }')"
+  [ "${n:-0}" -ge 1 ] || n=1
+  printf '%s' "$n"
+}
+
 # The registry key for a client name: its id — unless the registry still has a legacy
 # entry under the NAME and none under the id (not migrated yet: wpsite migrate-ids).
 _wkey() { # name
@@ -362,6 +424,7 @@ _wkey() { # name
 # machine's mandos doesn't know are left out — no name to show), legacy name keys as is.
 wclient_list() {
   local k n map; map="$(_mandos client list --ids 2>/dev/null || true)"
+  _client_links_refresh "$map"
   while IFS= read -r k; do
     [ -n "$k" ] || continue
     if _is_id "$k"; then
@@ -391,6 +454,18 @@ wclient_unset() { C="$(_wkey "$1")" K="$2" _wq_write 'del(.clients[strenv(C)][st
 wclient_register() { # client
   local k; k="$(_wkey "$1")"
   C="$k" N="$1" D="$(date +%Y-%m-%d)" _wq_write ".clients[strenv(C)].registered = (.clients[strenv(C)].registered // strenv(D))$(_whint "$k" "$1")"
+}
+# A NEW client (first passing test / first backup): registered WITH its own backup folder,
+# before anything of it reaches the Drive. An entry that already exists keeps what it has —
+# no backup_folder there means "backups are still directly in 100_Backup" (move-backups).
+wclient_register_new() { # client
+  local folder k
+  if wclient_has "$1"; then wclient_register "$1"; return; fi
+  folder="$(backup_folder_for "$1")" || return 1
+  k="$(_wkey "$1")"
+  C="$k" N="$1" D="$(date +%Y-%m-%d)" F="$folder" \
+    _wq_write ".clients[strenv(C)].registered = strenv(D) | .clients[strenv(C)].backup_folder = strenv(F)$(_whint "$k" "$1")" || return 1
+  _WPSITE_CLOUD_MAP=""
 }
 wclient_forget() { C="$(_wkey "$1")" _wq_write 'del(.clients[strenv(C)])'; }
 
@@ -502,6 +577,37 @@ client_link() { # name
     rm -f "$link"                                           # the name now belongs to another client
   fi
   ln -s ".ids/$id" "$link"
+}
+
+# The same for ALL clients at once, for the commands that only list (status, list, stop
+# --all …): renames arrive by themselves with mandos's team sync, so a replica must not
+# look "not built" until somebody names it. Only re-points links of id folders that exist;
+# never creates folders, never touches a real one. One readlink call, so it is cheap.
+_client_links_refresh() { # "id<TAB>name" lines
+  local map="$1" root l links=() have_now want id n
+  root="$(config_base_dir 2>/dev/null)/clients" || return 0
+  [ -n "$map" ] && [ -d "$root/.ids" ] || return 0
+  for l in "$root"/*; do [ -L "$l" ] && links+=("$l"); done
+  have_now=""
+  [ "${#links[@]}" -gt 0 ] && have_now="$(paste <(printf '%s\n' "${links[@]##*/}") <(readlink "${links[@]}"))"
+  want="$(while IFS=$'\t' read -r id n; do
+      [ -n "$n" ] && [ -d "$root/.ids/$id" ] || continue
+      if [ -e "$root/$n" ] && [ ! -L "$root/$n" ]; then continue; fi
+      printf '%s\t.ids/%s\n' "$n" "$id"
+    done <<< "$map")"
+  [ -n "$want" ] || return 0
+  # Old names of a client that has its right link, and wrong targets, go first (a swap).
+  while IFS=$'\t' read -r n id; do
+    [ -n "$n" ] || continue
+    printf '%s\n' "$want" | grep -qxF "$n"$'\t'"$id" && continue
+    if printf '%s\n' "$want" | cut -f1 | grep -qxF "$n" || printf '%s\n' "$want" | cut -f2 | grep -qxF "$id"; then
+      rm -f "${root:?}/$n"
+    fi
+  done <<< "$have_now"
+  while IFS=$'\t' read -r n id; do
+    [ -L "$root/$n" ] || ln -s "$id" "$root/$n" 2>/dev/null || true
+  done <<< "$want"
+  return 0
 }
 
 # The real folder behind clients/<name> (resolves the symlink) — for anything that
@@ -619,20 +725,36 @@ client_domains() { # client
 # the team's working folder and must never be touched by wpsite.
 WPSITE_CLOUD_BACKUP_SUBDIR="100_Backup"
 
-# Cloud backup dir for a client, as <cloud_base>/<project-folder>/100_Backup.
+# Where a client's backups live on the Drive:
+#   <cloud_base>/<project-folder>/100_Backup[/<backup_folder>]
 # The <project-folder> is, in order of precedence:
-#   1. clients.<c>.cloud_dir  — a FULL absolute path, used verbatim (machine-specific,
-#      discouraged in the shared team config; escape hatch only).
-#   2. clients.<c>.cloud_folder — just the folder NAME under cloud_base (PORTABLE:
-#      resolves against each colleague's own cloud_base). Use this when the site's
-#      backup domain (a staging/dev URL) doesn't match the curated Drive folder name.
+#   1. clients.<c>.cloud_dir  — a FULL absolute path, used verbatim as the backup dir
+#      (machine-specific, discouraged; escape hatch only — no backup_folder is added).
+#   2. mandos's cloud_folder — just the folder NAME under cloud_base (PORTABLE: resolves
+#      against each colleague's own cloud_base). It belongs to the CUSTOMER, so two servers
+#      of one customer share it — which is why each has its own backup_folder below it.
 #   3. the production domain derived from meta.env (_cloud_domain_from_meta).
-# Empty when cloud_base is unset (feature off) or no folder can be determined. The
-# domain folder itself is NEVER created — cloud_available() requires it to pre-exist,
-# so only the 100_Backup subfolder is ever written.
-client_cloud_dir() { # client
-  local override; override="$(wclient_get "$1" cloud_dir)"
-  if [ -n "$override" ]; then expand_tilde "$override"; return 0; fi
+# backup_folder (wpsite's registry): the server's own folder inside 100_Backup, set when it
+# is registered or moved (`wpsite move-backups`). Unset = directly in 100_Backup (the old
+# layout). It is ONLY ever read from the registry, never derived from a name — so a rename
+# can't point wpsite at another folder.
+# The project folder itself is NEVER created — cloud_available() requires it to exist.
+
+# The client's backup_folder ("" = old layout). Non-zero when that can't be told (registry
+# configured but unreadable, or a value that isn't a plain folder name): "unknown" must
+# never look like the old layout — sync would see an empty folder and delete local backups.
+client_backup_folder() { # client
+  local f v; f="$(wpsite_team_file)"
+  [ -n "$f" ] || return 0                       # no registry at all (dev box)
+  [ -r "$f" ] || return 1
+  v="$(C="$(_wkey "$1")" yq -r '.clients[strenv(C)].backup_folder // ""' "$f" 2>/dev/null)" || return 1
+  [ -z "$v" ] || _valid_site_name "$v" || return 1
+  printf '%s' "$v"
+}
+
+# <project>/100_Backup of a client, WITHOUT its own folder. Empty when the cloud is off or
+# no project folder is known. Not meaningful with a cloud_dir override.
+client_cloud_root() { # client
   local base folder
   base="$(config_cloud_base)"
   [ -n "$base" ] || return 0
@@ -642,13 +764,148 @@ client_cloud_dir() { # client
   printf '%s/%s/%s' "${base%/}" "$folder" "$WPSITE_CLOUD_BACKUP_SUBDIR"
 }
 
-# True when a client's cloud dir resolves AND its parent (the Drive mount) exists
-# — i.e. we can safely read/write it. Guards every cloud op so an unmounted Drive
+client_cloud_dir() { # client
+  local override root folder; override="$(wclient_get "$1" cloud_dir)"
+  if [ -n "$override" ]; then expand_tilde "$override"; return 0; fi
+  root="$(client_cloud_root "$1")"
+  [ -n "$root" ] || return 0
+  folder="$(client_backup_folder "$1")" || return 0     # unknown → no cloud dir at all
+  printf '%s%s' "$root" "${folder:+/$folder}"
+}
+
+# The folder that must already exist before wpsite writes: the PROJECT folder (the parent
+# of 100_Backup), or the parent of a cloud_dir override.
+client_project_dir() { # client
+  local dir folder; dir="$(client_cloud_dir "$1")"
+  [ -n "$dir" ] || return 0
+  if [ -z "$(wclient_get "$1" cloud_dir)" ]; then
+    folder="$(client_backup_folder "$1" || true)"; dir="${dir%"${folder:+/$folder}"}"
+  fi
+  dirname "$dir"
+}
+
+# True when a client's cloud dir resolves AND its project folder (so: the Drive mount)
+# exists — i.e. we can safely read/write it. Guards every cloud op so an unmounted Drive
 # degrades to a warning, never a failure.
 cloud_available() { # client
-  local dir; dir="$(client_cloud_dir "$1")"
-  [ -n "$dir" ] || return 1
-  [ -d "$(dirname "$dir")" ]
+  [ -n "$(client_cloud_dir "$1")" ] || return 1
+  [ -d "$(client_project_dir "$1")" ]
+}
+
+# --- one backup folder per server (the guard) -------------------------------------------
+# Two servers writing into the same folder would download each other's backups, prune each
+# other's and build the wrong site. Every command that writes, syncs or prunes on the Drive
+# calls cloud_guard first; it refuses, naming both, when the folder isn't this server's own —
+# and while a move of its backups is unfinished (cmd_move_backups.sh).
+
+# "name<TAB>lower-cased backup dir" of every registered client (macOS and the Drive ignore
+# case). Built once per command; "" = rebuild.
+_WPSITE_CLOUD_MAP=""
+_cloud_map_build() { # [all]
+  local f ids k n cdir folder path every="${1:-}"
+  _WPSITE_CLOUD_MAP="-"
+  f="$(wpsite_team_file)"; [ -n "$f" ] && [ -r "$f" ] || return 0
+  ids="$(_mandos client list --ids 2>/dev/null || true)"
+  # Only entries whose backup_folder occurs more than once can clash (plus cloud_dir
+  # overrides), so after the move this asks mandos nothing. `all` = really every client.
+  while IFS='|' read -r k cdir folder; do
+    [ -n "$k" ] || continue
+    n="$k"
+    if _is_id "$k"; then
+      n="$(printf '%s\n' "$ids" | awk -F'\t' -v id="$k" '$1 == id { print $2; exit }')"
+      [ -n "$n" ] || continue                   # a client this mandos doesn't know
+    fi
+    if [ -n "$cdir" ]; then path="$(expand_tilde "$cdir")"
+    else
+      path="$(client_cloud_root "$n")"; [ -n "$path" ] || continue
+      path="$path${folder:+/$folder}"
+    fi
+    _WPSITE_CLOUD_MAP="$_WPSITE_CLOUD_MAP
+$n	$(printf '%s' "${path%/}" | tr '[:upper:]' '[:lower:]')"
+  done < <(yq -r '(.clients // {}) | to_entries | .[] | [.key, (.value.cloud_dir // ""), (.value.backup_folder // "")] | join("|")' "$f" 2>/dev/null \
+    | awk -F'|' -v any="${every:+1}" '{ l[NR] = $0; f[NR] = $3; d[NR] = $2; c[$3]++; if ($2 != "") any = 1 } END { for (i = 1; i <= NR; i++) if (any || c[f[i]] > 1 || d[i] != "") print l[i] }')
+  return 0
+}
+
+# Is this client's backup folder its own? Non-zero + an explanation when not. Call it
+# directly (not in $(…)), so the map is kept for the next client.
+cloud_guard() { # client
+  local mine others
+  if [ -n "$(_move_open_file "$1" 2>/dev/null)" ]; then
+    log_error "$1: a move of its Drive backups was interrupted — finish it first: wpsite move-backups $1 --apply  (or --undo)"
+    return 1
+  fi
+  if wteam_readable && ! client_backup_folder "$1" >/dev/null; then
+    log_error "$1: its backup folder can't be read from wpsite's registry ($(wpsite_team_file)) — nothing is done on the Drive."
+    return 1
+  fi
+  [ -n "$_WPSITE_CLOUD_MAP" ] || _cloud_map_build
+  mine="$(printf '%s\n' "$_WPSITE_CLOUD_MAP" | N="$1" awk -F'\t' '$1 == ENVIRON["N"] { print $2; exit }')"
+  [ -n "$mine" ] || return 0
+  others="$(printf '%s\n' "$_WPSITE_CLOUD_MAP" | N="$1" P="$mine" awk -F'\t' '$2 == ENVIRON["P"] && $1 != ENVIRON["N"] { printf "%s%s", s, $1; s = ", " }')"
+  [ -n "$others" ] || return 0
+  log_error "$1 and $others use the SAME backup folder on the Drive — refusing, or their backups would be mixed and pruned together:"
+  log_error "  $(client_cloud_dir "$1")"
+  log_error "  Give each its own (backup_folder in $(wpsite_team_file)) or its own project folder in mandos."
+  return 1
+}
+
+# The state file of an unfinished `wpsite move-backups` for this client; empty when none.
+_move_state_dir() { printf '%s/clients/.move-backups/%s' "$(config_base_dir)" "$(_wkey "$1")"; } # client
+_move_open_file() { # client
+  local f; f="$(_move_state_dir "$1")/open"
+  [ -f "$f" ] && printf '%s' "$f"
+  return 0
+}
+
+# The team's name of a client from the TEAM file (what shared folders are called); a
+# private client uses its own name. Non-zero when it is a team client but the team file
+# can't be read now — never fall back to a personal name for a shared folder.
+_team_name_now() { # client
+  local id list n=""
+  id="$(client_id "$1")"
+  [ -n "$id" ] || { printf '%s' "$1"; return 0; }
+  if list="$(_mandos team list --ids 2>/dev/null)"; then
+    n="$(printf '%s\n' "$list" | awk -F'\t' -v id="$id" '$1 == id { print $2; exit }')"
+  elif [ "$(client_get "$1" origin)" = team ]; then
+    n="$(client_team_name "$1")"
+    [ -n "$n" ] || return 1
+  fi
+  printf '%s' "${n:-$1}"
+}
+
+# Is <folder> free for <client> inside its 100_Backup? Not when another server in the
+# registry uses that name, and not when the folder already holds backups that aren't this
+# client's — e.g. the archive of a removed server that had the same name.
+_backup_folder_free() { # client folder root
+  local f key used id mine="" any=""
+  f="$(wpsite_team_file)"; key="$(_wkey "$1")"
+  used="$(C="$key" F="$2" yq -r '(.clients // {}) | to_entries | .[] | select(.key != strenv(C) and .value.backup_folder == strenv(F)) | .key' "$f" 2>/dev/null)" || return 1
+  [ -z "$used" ] || return 1
+  [ -n "$3" ] && [ -d "$3/$2" ] || return 0
+  for id in "$3/$2"/*/; do
+    id="${id%/}"; id="${id##*/}"
+    if [ "$id" = "${WPSITE_WPSTG_SUBDIR:-wp-staging}" ]; then any=1; continue; fi
+    _is_backup_id "$id" || continue
+    any=1
+    if [ -d "$(client_backup_dir "$1")/$id" ]; then mine=1; break; fi
+  done
+  [ -z "$any" ] || [ -n "$mine" ]
+}
+
+# The backup folder a client should have: its team name, or <name>-2, -3 … when taken.
+backup_folder_for() { # client
+  local name root n i cur; name="$(_team_name_now "$1")" \
+    || { log_error "$1: the team file isn't readable — can't tell the team's name for its backup folder (is Google Drive mounted?)"; return 1; }
+  _valid_site_name "$name" || { log_error "$1: '$name' can't be a backup folder name"; return 1; }
+  root="$(client_cloud_root "$1")"; n="$name"; i=2
+  cur="$(client_backup_folder "$1" || true)"     # what it already has is its own
+  while [ "$n" != "$cur" ] && ! _backup_folder_free "$1" "$n" "$root"; do
+    [ "$i" -le 20 ] || { log_error "$1: no free backup folder name (tried $name … $n)"; return 1; }
+    n="$name-$i"; i=$((i + 1))
+  done
+  [ "$n" = "$name" ] || log_warn "$1: 100_Backup/$name belongs to another server (or its archive) — using 100_Backup/$n"
+  printf '%s' "$n"
 }
 
 # A backup dir is "complete" (eligible to sync/build) only with all core artifacts.
@@ -797,31 +1054,70 @@ _local_host_from_url() {
   printf '%s.test' "$host"
 }
 
-# Local hostname for a replica, e.g. acme.test. Overridable via clients.<c>.local_host.
-client_local_host() {
-  local client="$1"
-  local override; override="$(wclient_get "$client" local_host)"
-  [ -n "$override" ] && { printf '%s' "$override"; return; }
+# --- a built replica keeps its names ------------------------------------------------------
+# Container names and the address are fixed when a replica is BUILT and read back from its
+# docker dir afterwards, so a client renamed in mandos (admin renames arrive by themselves)
+# keeps a working replica; the next build uses the new name.
 
-  # Dynamically extract from the newest backup's meta.env if it exists
-  local backup_dir latest meta source_home
-  backup_dir="$(client_backup_dir "$client")"
-  if [ -d "$backup_dir" ]; then
-    # shellcheck disable=SC2012
-    latest="$(ls -td "$backup_dir"/*/ 2>/dev/null | head -1)"
-    latest="${latest%/}"
-    meta="$latest/meta.env"
-    if [ -f "$meta" ]; then
-      source_home="$(grep -m1 "^SOURCE_HOME=" "$meta" 2>/dev/null | cut -d= -f2- || true)"
-      if [ -n "$source_home" ]; then
-        _local_host_from_url "$source_home"
-        return
-      fi
-    fi
+# The <name> in wp_<name>_app / wp_<name>_db / project wpsite_<name> / the proxy route file.
+# Recorded in the generated compose file itself — so this also covers replicas built before
+# this rule existed. Not built → the site's own name.
+target_stack() { # site
+  local f n=""; f="$(target_docker_dir "$1" 2>/dev/null || true)/docker-compose.yml"
+  [ -f "$f" ] && n="$(_compose_stack "$f")"
+  printf '%s' "${n:-$1}"
+}
+_compose_stack() { sed -n 's/^[[:space:]]*container_name:[[:space:]]*wp_\(.*\)_app[[:space:]]*$/\1/p' "$1" | head -n1; } # compose_file
+
+# The stack name for a NEW build: the site's name — unless another built site still runs
+# under it (built as "a", renamed since; now this client is called "a"). Taking it would
+# tear down that site's containers and database, so a piece of the id is added.
+new_stack() { # site
+  local root f own id; root="$(config_base_dir)"
+  own="$(cd "$(target_docker_dir "$1")" 2>/dev/null && pwd -P || true)"
+  for f in "$root"/clients/.ids/*/docker/docker-compose.yml "$root"/clients/*/docker/docker-compose.yml "$root"/dev/*/docker/docker-compose.yml; do
+    [ -f "$f" ] && [ "$(_compose_stack "$f")" = "$1" ] || continue
+    [ "$(cd "$(dirname "$f")" && pwd -P)" != "$own" ] || continue
+    id="$(client_id "$1")"
+    printf '%s-%s' "$1" "${id:+${id:0:8}}"
+    [ -n "$id" ] || printf 'new'
+    return 0
+  done
+  printf '%s' "$1"
+}
+
+# The address a build gives a client's replica: clients.<c>.local_host, else
+# <team name>.test — so two servers of one customer run side by side, and the address is
+# the same on every Mac.
+client_build_host() { # client
+  local override; override="$(wclient_get "$1" local_host)"
+  if [ -n "$override" ]; then printf '%s' "$override"; else printf '%s.test' "$(client_shared_name "$1")"; fi
+}
+
+# The address of a client's replica as it is NOW: what its last build recorded. A replica
+# built before addresses were recorded keeps the one it got then (override, else derived
+# from the newest backup's domain); not built → what a build would use.
+WPSITE_HOST_FILE=".wpsite-host"
+client_local_host() { # client
+  local dir h; dir="$(client_docker_dir "$1")"
+  if [ -s "$dir/$WPSITE_HOST_FILE" ]; then head -n1 "$dir/$WPSITE_HOST_FILE" | tr -d '[:space:]'; return 0; fi
+  if [ -f "$dir/docker-compose.yml" ] && [ -z "$(wclient_get "$1" local_host)" ]; then
+    h="$(_legacy_local_host "$1")"
+    [ -z "$h" ] || { printf '%s' "$h"; return 0; }
   fi
+  client_build_host "$1"
+}
 
-  # Fallback to the client identifier
-  printf '%s.test' "$client"
+# The pre-recording rule: the newest backup's SOURCE_HOME with its TLD swapped for .test.
+_legacy_local_host() { # client
+  local d home; d="$(client_backup_dir "$1")"
+  [ -d "$d" ] || return 0
+  # shellcheck disable=SC2012
+  d="$(ls -td "$d"/*/ 2>/dev/null | head -1)"
+  [ -f "${d%/}/meta.env" ] || return 0
+  home="$(grep -m1 "^SOURCE_HOME=" "${d%/}/meta.env" 2>/dev/null | cut -d= -f2- || true)"
+  [ -z "$home" ] || _local_host_from_url "$home"
+  return 0
 }
 
 # Local hostname for either kind of site. Dev sites store their host explicitly

@@ -96,12 +96,14 @@ cmd_php() {
   [ -n "$site" ] || die "Usage: wpsite php <site> [<X.Y>]"
 
   config_require
+  site="$(client_resolve "$site")" || exit 1
   require_target "$site"
   require docker
 
-  local docker_dir project app_c compose
+  local docker_dir stack project app_c compose
   docker_dir="$(target_docker_dir "$site")"
-  project="wpsite_${site}"; app_c="wp_${site}_app"
+  stack="$(target_stack "$site")"
+  project="wpsite_${stack}"; app_c="wp_${stack}_app"
   compose="$docker_dir/docker-compose.yml"
   [ -f "$compose" ] \
     || die "Nothing built for '$site'. Build it first ('wpsite build $site' / 'wpsite new')."

@@ -35,6 +35,7 @@ cmd_list() {
   # picker so you can clone from an existing on-disk backup — no fresh backup / network).
   if [ "${1:-}" = "--backups" ]; then
     local bc="${2:-}" bdir d
+    bc="$(client_resolve "$bc")" || exit 1
     # Registry-optional, like clone: gate on the backup DIRECTORY, not on the client
     # being registered, so a dev box with no registry can list the packets it holds.
     [ -n "$bc" ] || return 0
@@ -48,11 +49,12 @@ cmd_list() {
     return 0
   fi
   if [ -n "${1:-}" ]; then
-    if config_has_dev "$1"; then
-      _list_dev_site "$1"
+    local site; site="$(client_resolve "$1")" || exit 1
+    if config_has_dev "$site"; then
+      _list_dev_site "$site"
     else
-      require_client "$1"
-      _list_client_backups "$1"
+      require_client "$site"
+      _list_client_backups "$site"
     fi
   else
     _list_all_clients
@@ -90,8 +92,8 @@ _list_dev_site() { # name
 }
 
 _list_all_clients() {
-  local client backup_dir count latest access acc_list
-  acc_list="$(access_clients)"
+  local client backup_dir count latest access acc_list servers label
+  acc_list="$(access_clients)"; servers="$(client_servers)"
   printf '%-16s %-8s %-18s %s\n' "CLIENT" "BACKUPS" "LATEST" "ACCESS" >&2
   while IFS= read -r client; do
     [ -n "$client" ] || continue
@@ -107,7 +109,8 @@ _list_all_clients() {
     # Registries aren't linked: a client can outlive its mandos access (local-only).
     access="yes"
     printf '%s\n' "$acc_list" | grep -qxF "$client" || access="none (local only)"
-    printf '%-16s %-8s %-18s %s\n' "$client" "$count" "${latest:--}" "$access"
+    label="$(printf '%s\n' "$servers" | N="$client" awk -F'\t' '$2 == ENVIRON["N"] { if ($3 != "" && $3 != $2) print $2 " (" $3 ")"; exit }')"
+    printf '%-16s %-8s %-18s %s\n' "${label:-$client}" "$count" "${latest:--}" "$access"
   done < <(config_clients)
 }
 

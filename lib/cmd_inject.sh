@@ -55,9 +55,10 @@ cmd_inject() {
   # Slug becomes a plugins/<slug> folder name — keep it filesystem-safe.
   [[ "$slug" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid --slug '$slug' (letters, digits, . _ - only)."
 
-  local docker_dir project plugins_dir
+  local docker_dir stack project plugins_dir
   docker_dir="$(target_docker_dir "$site")"
-  project="wpsite_${site}"
+  stack="$(target_stack "$site")"
+  project="wpsite_${stack}"
   [ -f "$docker_dir/docker-compose.yml" ] \
     || die "Nothing built for '$site' yet. Create it with 'wpsite new' or 'wpsite clone' first."
   plugins_dir="$docker_dir/wp-content/plugins"
@@ -99,13 +100,13 @@ EOF
   # unconditionally, not just on --activate. Best-effort: the mount is already done,
   # so a failure here warns rather than failing the inject. The sendmail→Mailpit shim
   # lives in the same layer — without it native mail() fails (php.ini points at it).
-  _install_sendmail_shim "wp_${site}_app"
-  if ! _ensure_wp_cli "wp_${site}_app"; then
-    log_warn "wp-cli could not be (re)installed in wp_${site}_app — 'docker exec ... wp' will fail."
+  _install_sendmail_shim "wp_${stack}_app"
+  if ! _ensure_wp_cli "wp_${stack}_app"; then
+    log_warn "wp-cli could not be (re)installed in wp_${stack}_app — 'docker exec ... wp' will fail."
   fi
 
   if [ "$activate" = 1 ]; then
-    _activate_injected "wp_${site}_app" "$slug" "$network" "$(target_local_host "$site")"
+    _activate_injected "wp_${stack}_app" "$slug" "$network" "$(target_local_host "$site")"
   fi
 }
 

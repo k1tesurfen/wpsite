@@ -44,6 +44,7 @@ cmd_push() {
   require rsync
   require ssh
   [ -n "$client" ] || die "Usage: wpsite push <client> [<devname>] [--fresh [--light|--full]] [--backup <id>] [--replace]"
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
 
   [ -n "$devname" ] || devname="$client-dev"

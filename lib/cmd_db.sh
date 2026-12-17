@@ -108,10 +108,11 @@ _db_last() {
 _db_open() { # site
   local site="$1"
   config_require
+  site="$(client_resolve "$site")" || exit 1
   require_target "$site"
   require docker
 
-  local db_c="wp_${site}_db"
+  local db_c; db_c="wp_$(target_stack "$site")_db"
   _adminer_running_db_check "$db_c" "$site"
 
   _adminer_image_ensure || die "Could not build the Adminer image."
@@ -132,6 +133,7 @@ _db_open_last() {
   config_require
   local last; last="$(_db_last)"
   [ -n "$last" ] || die "No previous site to reopen — run: wpsite db <site>"
+  last="$(client_resolve "$last")" || exit 1
   [ -n "$(target_kind "$last")" ] \
     || die "Last-used site '$last' no longer exists in the config — run: wpsite db <site>"
   log_info "Reopening last-used site: $last"

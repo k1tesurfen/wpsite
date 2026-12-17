@@ -2,25 +2,30 @@
 # Multisite (subdomain + domain-mapped) replica support for `build`. Gated behind
 # MULTISITE=1 in the backup's meta.env; the single-site path is untouched.
 #
-# Mapping rule: read every network domain from sites.csv and swap only the TLD to
-# .test, keeping the original host (shop.example.com -> shop.example.test). Handles
-# subdomain AND mapped subsites uniformly, all resolve via dnsmasq *.test.
+# Mapping rule: read every network domain from sites.csv and put it under the replica's own
+# host (shop.example.com -> shop.ksk-2026.test), so two replicas of the same network — a
+# clone, or a customer's second server — never share an address. All resolve via dnsmasq
+# *.test. (Replicas built before this swapped only the TLD; they keep that until rebuilt.)
 
 # Swap the TLD of a domain to .test.
 _swap_tld() { printf '%s.test' "${1%.*}"; }
 
 # Map a production network domain to its local .test host.
-#   ns empty (build) → legacy: swap only the TLD (shop.example.com → shop.example.test).
-#   ns set   (clone) → namespace every host under <ns>.test so the clone can't collide
-#                      with the client's own build (or another clone) on shared hosts:
+#   ns empty → swap only the TLD (shop.example.com → shop.example.test).
+#   ns with a dot (build) → a full host: the replica's address, e.g. ksk-2026.test — a
+#                      client's replica is always bare .test, never the dev suffix.
+#   ns without (clone) → the dev site's name; the dev suffix (default test) is added.
+#   Every host goes under that base, here <ns>.test:
 #       main domain            → <ns>.test            (matches the dev site's config host)
 #       <label>.<main>         → <label>.<ns>.test    (subdomain subsites)
 #       unrelated mapped domain→ <dom-dots-as-hyphens>.<ns>.test  (collision-free fallback)
 _ms_local_host() { # prod_domain main_prod_domain ns
   local d="$1" main="$2" ns="$3" sfx
-  # ns empty = the CLIENT build path: always bare .test, never the dev suffix.
   if [ -z "$ns" ]; then _swap_tld "$d"; return; fi
-  sfx="$(config_dev_suffix)"
+  case "$ns" in
+    *.*) sfx="${ns#*.}"; ns="${ns%%.*}" ;;
+    *)   sfx="$(config_dev_suffix)" ;;
+  esac
   if [ "$d" = "$main" ]; then
     printf '%s.%s' "$ns" "$sfx"
   elif [ "$d" != "${d%".$main"}" ]; then          # d ends with ".$main" → subdomain subsite
@@ -101,25 +106,25 @@ _ms_rewrite_content() { # app_container sites.csv [ns]
 }
 
 # Proxy route listing every local domain: Host(`a`) || Host(`b`) || …
-_ms_write_route() { # client sites.csv [ns]
-  local client="$1" csv="$2" ns="${3:-}" dyn rule="" prod local_d
+_ms_write_route() { # stack sites.csv [ns]
+  local stack="$1" csv="$2" ns="${3:-}" dyn rule="" prod local_d
   dyn="$(_proxy_dynamic_dir)"; mkdir -p "$dyn"
   while read -r prod local_d; do
     [ -n "$local_d" ] || continue
     rule="${rule:+$rule || }Host(\`$local_d\`)"
   done < <(_ms_pairs "$csv" "$ns")
-  cat > "$dyn/$client.yml" <<EOF
+  cat > "$dyn/$stack.yml" <<EOF
 http:
   routers:
-    $client:
+    $stack:
       rule: "$rule"
       entryPoints: [web]
-      service: $client
+      service: $stack
   services:
-    $client:
+    $stack:
       loadBalancer:
         servers:
-          - url: "http://wp_${client}_app:80"
+          - url: "http://wp_${stack}_app:80"
 EOF
 }
 

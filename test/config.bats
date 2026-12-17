@@ -53,12 +53,15 @@ setup() {
   [ "$output" = "baker-custom.test" ]
 }
 
-@test "client_local_host dynamically extracts from meta.env when backup exists" {
+@test "client_local_host: a replica built before addresses were recorded keeps its domain-based one" {
   local d
   d="$(client_backup_dir acme)/20260101_120000"
   mkdir -p "$d"
   echo "SOURCE_HOME=https://www.buy-my-site.co.uk" > "$d/meta.env"
   
+  run client_local_host acme                    # not built: what the next build will use
+  [ "$output" = "acme.test" ]
+  mkdir -p "$(client_docker_dir acme)"; echo "services: {}" > "$(client_docker_dir acme)/docker-compose.yml"
   run client_local_host acme
   [ "$output" = "buy-my-site.test" ]
   

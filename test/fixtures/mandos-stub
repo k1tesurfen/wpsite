@@ -6,20 +6,41 @@
 # defaulting to WPSITE_CONFIG — using yq, and implements ONLY the subcommands wpsite
 # calls. Keep in sync with the mandos adapters in lib/common.sh. Clients may carry an
 # `id:` (mandos ≥ 0.4.0); `client get <n> id` then answers it like real mandos.
+#
+# Customers (mandos with `customers:`): a client may carry `team_name:` and `customer:` (an
+# id in the top-level `customers:` map, name → {id, team_name}). With MANDOS_STUB_OLD=1 the
+# stub behaves like 0.5.1: no name lookup, `client list --servers` ignores its flag.
 set -u
 cfg="${MANDOS_STUB_CONFIG:-${WPSITE_CONFIG:-}}"
 
 # shellcheck disable=SC2088  # "~/" here is a case PATTERN, not an attempt to expand it.
 _untilde() { case "$1" in "~/"*) printf '%s\n' "$HOME/${1#\~/}" ;; *) printf '%s\n' "$1" ;; esac; }
 
+# Local name, else team name, else a customer's name when it has exactly ONE server.
+_resolve() {
+  local n="$1" hit
+  if [ -n "${MANDOS_STUB_OLD:-}" ] || N="$n" yq -e '(.clients // {}) | has(strenv(N))' "$cfg" >/dev/null 2>&1; then printf '%s' "$n"; return; fi
+  hit="$(N="$n" yq -r '(.clients // {}) | to_entries | .[] | select(.value.team_name == strenv(N)) | .key' "$cfg" 2>/dev/null)"
+  [ -n "$hit" ] || hit="$(_servers | N="$n" awk -F'\t' '$5 == ENVIRON["N"] || $6 == ENVIRON["N"] { print $2 }')"
+  if [ "$(printf '%s\n' "$hit" | grep -c .)" = 1 ]; then printf '%s' "$hit"; else printf '%s' "$n"; fi
+}
+_servers() {
+  yq -r '.customers as $c | (.clients // {}) | to_entries | .[] | select(.value.id != null) | .value.customer as $k
+    | [.value.id, .key, .value.team_name // "", $k // "",
+       (($c // {}) | to_entries | map(select(.value.id == $k)) | .[0].key) // "",
+       (($c // {}) | to_entries | map(select(.value.id == $k)) | .[0].value.team_name) // ""] | join("\t")' "$cfg" 2>/dev/null || true
+}
+
 group="${1:-}"; shift 2>/dev/null || true
 case "$group" in
   client)
     sub="${1:-}"; shift 2>/dev/null || true
+    case "$sub" in has|get|set|unset) n="$(_resolve "${1:-}")"; shift 2>/dev/null || true; set -- "$n" "$@" ;; esac
     case "$sub" in
       list)
              if [ "${1:-}" = --ids ]; then
                yq -r '(.clients // {}) | to_entries | .[] | select(.value.id != null) | .value.id + "\t" + .key' "$cfg" 2>/dev/null || true
+             elif [ "${1:-}" = --servers ] && [ -z "${MANDOS_STUB_OLD:-}" ]; then _servers
              else
                yq -r '(.clients // {}) | keys | .[]' "$cfg" 2>/dev/null || true
              fi ;;
@@ -41,9 +62,12 @@ case "$group" in
     esac
     ;;
   team)
-    # team list --ids: ids the TEAM registry has (MANDOS_STUB_TEAM_IDS, one per line).
+    # team list --ids: ids the TEAM registry has — MANDOS_STUB_TEAM_IDS (one per line, all
+    # named "team"), or MANDOS_STUB_TEAM_FILE: a file of "id<TAB>name" lines (missing file
+    # = team file unreachable → exit 1).
     case "${1:-}" in
-      list) for i in ${MANDOS_STUB_TEAM_IDS:-}; do printf '%s\tteam\n' "$i"; done ;;
+      list) if [ -n "${MANDOS_STUB_TEAM_FILE:-}" ]; then cat "$MANDOS_STUB_TEAM_FILE" 2>/dev/null || exit 1; exit 0; fi
+            for i in ${MANDOS_STUB_TEAM_IDS:-}; do printf '%s\tteam\n' "$i"; done ;;
       *) echo "stub mandos: unknown team subcommand: ${1:-}" >&2; exit 2 ;;
     esac
     ;;

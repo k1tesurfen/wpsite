@@ -290,6 +290,7 @@ FOOT
 cmd_review() {
   local client="${1:-}"
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
   local dir; dir="$(_latest_upgrade_dir "$client")"
   [ -n "$dir" ] && [ -f "$dir/review.html" ] \

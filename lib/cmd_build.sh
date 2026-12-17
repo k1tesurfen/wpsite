@@ -883,12 +883,13 @@ cmd_build() {
   done
 
   config_require_registry
+  client="$(client_resolve "$client")" || exit 1
   require_client "$client"
   require docker
 
   local backup_dir local_host
   backup_dir="$(client_backup_dir "$client")"
-  local_host="$(client_local_host "$client")"
+  local_host="$(client_build_host "$client")"   # NOT client_local_host: a rebuild takes the current name
 
   [ -d "$backup_dir" ] && [ -n "$(ls -A "$backup_dir" 2>/dev/null)" ] \
     || die "No backups found for $client (run: wpsite backup $client)"
@@ -906,17 +907,19 @@ cmd_build() {
   fi
   [ -f "$latest/db.sql" ] && [ -f "$latest/wp-content.tar.gz" ] \
     || die "Backup at $latest is incomplete (missing db.sql or wp-content.tar.gz)."
+  log_info "Building $(client_label "$client") → http://$local_host"
   log_info "Using backup: $(basename "$latest")$([ -z "$backup_id" ] && echo ' (newest)')"
 
-  _build_from_backup "$latest" "$client" "$local_host" "$(wclient_get "$client" deactivate_plugins)"
+  _build_from_backup "$latest" "$client" "$local_host" "$(wclient_get "$client" deactivate_plugins)" "$local_host"
 }
 
 # Given a chosen backup dir, a target site name and its local host, produce a
 # running replica. Shared by `build` (target = the client) and `clone` (target =
 # a new dev site). `target` drives the compose project / container / dir / route
 # names; deactivate_slugs is the source client's clients.<c>.deactivate_plugins.
-# ms_ns (5th, optional) namespaces a MULTISITE clone's hosts under <ms_ns>.test so it
-# can't collide with the client's own build — empty for `build` (legacy TLD swap).
+# ms_ns (5th, optional) namespaces a MULTISITE's hosts (see _ms_local_host): `build` passes
+# the replica's full host (ksk-2026.test → shop.ksk-2026.test), `clone` the dev site name.
+# So neither a clone nor a second server of the same customer can collide.
 _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
   local latest="$1" target="$2" local_host="$3" extra_deactivate="${4:-}" ms_ns="${5:-}"
   local local_url="http://$local_host" docker_dir
@@ -932,13 +935,21 @@ _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
     [ -n "$im" ] || die "ImageMagick required for placeholder backups. Install: brew install imagemagick"
   fi
 
-  local project="wpsite_${target}" db_c="wp_${target}_db" app_c="wp_${target}_app"
+  # The old replica goes under the names it was BUILT with; the new one gets the site's
+  # name of today. Both are fixed in the compose file from here on (target_stack).
+  local old_stack stack; old_stack="$(target_stack "$target")"; stack="$(new_stack "$target")"
+  local project="wpsite_${stack}" db_c="wp_${stack}_db" app_c="wp_${stack}_app"
 
   # --- Tear down any existing replica, then reset the working dir ---
   # Use the project name so this actually stops the old containers + wipes the DB
   # volume (a fresh import must not inherit stale data). Runs even if the dir is
   # gone, so orphaned containers from a deleted dir still get cleaned.
   log_info "Tearing down any existing '$target' replica..."
+  if [ "$old_stack" != "$stack" ]; then
+    log_info "  (it was built as '$old_stack')"
+    _compose_down "wpsite_${old_stack}" "$docker_dir"
+    _proxy_remove_route "$old_stack"
+  fi
   _compose_down "$project" "$docker_dir"
   rm -rf "$docker_dir"
   mkdir -p "$docker_dir"
@@ -1006,7 +1017,7 @@ _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
   is_ms="$(_meta_get MULTISITE "$meta")"
   if [ "$is_ms" = "1" ] && [ -f "$sites_csv" ]; then
     local main_prod; main_prod="$(_ms_main_domain "$sites_csv")"
-    # main site's local host — namespaced under <ms_ns>.test for a clone, else TLD-swap.
+    # main site's local host — the namespace itself (_ms_local_host).
     local_host="$(_ms_local_host "$main_prod" "$main_prod" "$ms_ns")"
     local_url="http://$local_host"
     ms_php="$(_ms_config_extra "$local_host" "$(_meta_get SUBDOMAIN_INSTALL "$meta")")"
@@ -1023,6 +1034,7 @@ _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
   _write_php_ini php-wpsite.ini
   _write_apache_php_conf apache-wpsite.conf
   _render_compose "$db_c" "$app_c" "$image" "$target" "$local_host" "$ms_php" "$table_prefix" > docker-compose.yml
+  printf '%s\n' "$local_host" > "$WPSITE_HOST_FILE"   # the replica's address until its next build
 
   # Start the shared infra (proxy + Mailpit) — both create/use the proxy network
   # the compose file joins — BEFORE bringing the replica up.
@@ -1040,7 +1052,7 @@ _build_from_backup() { # latest target local_host deactivate_slugs [ms_ns]
 
   # Register the replica's route with the proxy (Traefik picks it up via file-watch).
   # Multisite lists every subsite domain; single-site is the one host.
-  if [ "$is_ms" = "1" ]; then _ms_write_route "$target" "$sites_csv" "$ms_ns"; else _proxy_write_route "$target" "$local_host"; fi
+  if [ "$is_ms" = "1" ]; then _ms_write_route "$stack" "$sites_csv" "$ms_ns"; else _proxy_write_route "$stack" "$local_host"; fi
 
   # Connect over TCP (-h127.0.0.1), not the default socket: the image creates the
   # user as 'wordpress'@'%' (TCP), not @'localhost' (socket), so a socket login is
