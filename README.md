@@ -74,6 +74,8 @@ after `mandos client import`:
 
 ```bash
 wpsite stop --all                 # running replicas keep their old mounts
+wpsite move-backups --all          # dry run: give each server its own folder in 100_Backup
+wpsite move-backups --all --apply  # (after `wpsite backup sync --all`); --undo moves back
 wpsite migrate-ids                # dry run: what gets re-keyed / moved
 wpsite migrate-ids --apply        # registry: name → id (one person, once — idempotent);
                                   # folders: clients/<name>/ → clients/.ids/<id>/ + link
@@ -104,7 +106,7 @@ wpsite maintenance <c> [off]   # status of apply's maintenance lock on productio
 wpsite backup  <client>   # snapshot a remote site → local backup artifacts (media → placeholders)
 wpsite backup --all       # …back up every configured client, one after another
 wpsite backup --full <c>  # …download REAL media instead (larger, exact replica)
-wpsite build   <client>   # (re)build & run a backup at http://<client>.test (newest by default)
+wpsite build   <client>   # (re)build & run a backup at http://<team name>.test (newest by default)
 wpsite build <c> --backup <id>   # …use a specific backup (id from `wpsite list <c>`)
 wpsite start   <client>   # start a stopped replica (keeps data)
 wpsite stop    <client>   # stop a running replica (keeps data, restartable)
@@ -177,7 +179,7 @@ clients:
       advanced-custom-fields-pro: "Pro, licence with the customer (2026-09-23)"
     manual_updates:
       greyd_suite: "updates only visible in wp-admin (2026-09-23)"
-    # local_host: acme.test   # optional override (default derived from the live domain)
+    # local_host: acme.test   # optional override (default: the server's team name)
 ```
 
 Deleting a client in mandos never touches wpsite (it simply loses production access);
@@ -189,7 +191,8 @@ local-only dev sites live under `<base_dir>/dev/<name>/`.
 
 ## Multi-site
 
-Every replica runs at once, each at `http://<client>.test`, via a shared Traefik
+Every replica runs at once, each at `http://<team name>.test` (the name the
+server has in the team — the same on every Mac), via a shared Traefik
 reverse proxy that `wpsite build` starts automatically (no per-replica ports). One
 optional one-time step removes the per-build `sudo`:
 

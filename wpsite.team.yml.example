@@ -25,6 +25,9 @@ clients:
   3f2a9c1e-5b7d-4e21-9a0c-6d8e1f2b3c4d:
     name_hint: acme
     registered: "2026-09-23"        # written by the first `wpsite backup acme`
+    backup_folder: acme             # its own folder in <project>/100_Backup — written by wpsite
+                                    # (registration / `wpsite move-backups`), don't edit by hand.
+                                    # Missing = backups still lie directly in 100_Backup
     hold_plugins:                   # never auto-updated by upgrade/apply (plugin OR theme
                                     # slugs) — `wpsite hold acme <slug> --reason "…"`
       advanced-custom-fields-pro: "Pro, Lizenz beim Kunden (2026-09-23)"
@@ -35,7 +38,7 @@ clients:
     # remote_tmp: ~/.wpsite_tmp     # remote backup staging dir (default /tmp). Set it (abs
     #                               # or ~/-relative, ABOVE the docroot) when the host's /tmp
     #                               # is small/quota-capped — e.g. Strato.
-    # local_host: acme.test         # replica hostname (default: derived from the live domain)
+    # local_host: acme.test         # replica hostname (default: <team name>.test)
     # login_path: /geheim-login     # custom wp-admin path (WPS Hide Login, …) for the GUI
     # deactivate_plugins:           # extra plugins to disable on the REPLICA
     #   - some-prod-only-plugin     # (caching/optimization/SMTP are disabled by default)
