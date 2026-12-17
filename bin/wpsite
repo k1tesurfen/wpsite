@@ -68,6 +68,9 @@ Commands:
           --apply         registry (dry run without --apply)
   migrate-ids         One-off (mandos 0.4.0): key the shared registry and the local
           --apply         client folders by mandos client id (dry run without --apply)
+  move-backups <client>|--all   Give each server its own folder in the Drive's
+          --apply         100_Backup (named like the server in the team; also after an
+          --undo          admin renamed it). Dry run without --apply; --undo moves back
   orphans             Local client folders of clients mandos no longer has: keep,
                       archive or delete each (Google Drive is never touched)
   new     [name]      Create a fresh blank dev site (no name → wizard)
@@ -163,7 +166,7 @@ main() {
   # command on the wrong machine at 11pm — NOT a security control: the real boundary is
   # that a dev box holds no production credential at all. See DEVBOX-PLAN.md §5.10.
   case "$cmd" in
-    apply|redirect|backup|push|test|prune|forget|hold|manual|migrate-registry|migrate-ids|maintenance)
+    apply|redirect|backup|push|test|prune|forget|hold|manual|migrate-registry|migrate-ids|move-backups|maintenance)
       if [ "$(config_role 2>/dev/null || true)" = "dev" ]; then
         die "'$cmd' is a gateway command, and this machine is configured as role=dev.
   Run it on the gateway — the machine holding the production SSH keys and Drive.
@@ -181,6 +184,7 @@ main() {
     forget)  cmd_forget "$@" ;;
     migrate-registry) cmd_migrate_registry "$@" ;;
     migrate-ids) cmd_migrate_ids "$@" ;;
+    move-backups) cmd_move_backups "$@" ;;
     orphans) cmd_orphans "$@" ;;
     new)     cmd_new "$@" ;;
     clone)   cmd_clone "$@" ;;
