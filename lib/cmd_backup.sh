@@ -292,54 +292,10 @@ _backup_one_client() { # client full_flag persist_flag
   return 0
 }
 
-# Keep the cloud mapping in sync with reality. A pinned cloud_folder covers the phase
-# where a site lives on *.wird.cool and its backups belong under the FINAL client-domain
-# folder. When the site later goes live (or rebrands) onto a DIFFERENT domain that has
-# its OWN LIVE_WEB folder, follow it automatically so nobody has to remember to re-pin.
-# Strictly gated — never guesses, never creates a folder, never writes for an unpinned
-# client (derivation already tracks a live site there):
-#   • only acts when clients.<c>.cloud_folder is already set;
-#   • only when this backup's live domain differs from that pin;
-#   • only when <cloud_base>/<new-domain> ALREADY exists as a project folder.
-# A detected domain with no folder (the normal under-construction state) is left alone.
-# A customer with SEVERAL servers is never followed: the folder is the customer's, and one
-# server's new domain (a relaunch) must not move the others. An admin changes it by hand.
-_backup_track_domain() { # client folder
-  local client="$1" folder="$2" meta domain cbase current
-  cbase="$(config_cloud_base)"; [ -n "$cbase" ] || return 0
-  [ -d "$cbase" ] || return 0                       # Drive not mounted → skip
-  current="$(client_get "$client" cloud_folder)"
-  [ -n "$current" ] || return 0                     # only auto-remap an existing pin
-  meta="$(client_backup_dir "$client")/$folder/meta.env"
-  [ -f "$meta" ] || return 0
-  domain="$(grep -m1 '^SOURCE_HOME=' "$meta" 2>/dev/null | cut -d= -f2- || true)"
-  domain="${domain#*://}"; domain="${domain%%/*}"; domain="${domain%%:*}"; domain="${domain#www.}"
-  [ -n "$domain" ] || return 0
-  [ "$domain" = "$current" ] && return 0            # already tracking it
-  [ -d "$cbase/$domain" ] || return 0               # new domain has no folder → leave the pin (still under construction)
-  if [ "$(client_sibling_count "$client")" -gt 1 ]; then
-    log_warn "  the site now runs on $domain, but its customer has several servers — the project folder stays $current."
-    log_warn "  If the customer moves there: an admin changes the folder in mandos, and the server folders in $current/$WPSITE_CLOUD_BACKUP_SUBDIR move along by hand."
-    return 0
-  fi
-  # The site now lives on a domain with its own project folder — follow it. mandos does
-  # it (`mandos cloud follow`, newer than 0.5.0): for a team client in the TEAM file, so the next
-  # import doesn't undo it — a local `client set` alone would flip back at every sync.
-  # Older mandos / team file not writable: the local write as before. Guarded so an
-  # unreachable registry can never abort the backup.
-  if _mandos cloud follow "$client" "$domain" 2>/dev/null; then
-    log_ok "  domain change detected → project folder now $domain (was $current)"
-  elif _client_file >/dev/null && client_set "$client" cloud_folder "$domain"; then
-    log_ok "  domain change detected → cloud_folder remapped on this Mac only: $current → $domain"
-  fi
-  _WPSITE_CLOUD_MAP=""
-  return 0
-}
-
 # Auto-push the just-made backup + enforce rolling retention. Cloud problems warn.
 _backup_post_cloud() { # client folder
   local client="$1" folder="$2" cdir cbase
-  _backup_track_domain "$client" "$folder"   # follow a real domain change before pushing
+  if _cloud_missing_folder "$client"; then return 0; fi
   if cloud_available "$client"; then
     if _cloud_push_one "$client" "$folder"; then log_ok "  ↑ cloud: $folder"
     else log_warn "  cloud push of $folder skipped/failed."; fi
@@ -347,11 +303,10 @@ _backup_post_cloud() { # client folder
     return 0
   fi
   cdir="$(client_cloud_dir "$client")"
-  [ -n "$cdir" ] || return 0   # cloud feature off, or no project folder derivable yet
+  [ -n "$cdir" ] || return 0   # cloud feature off
   cbase="$(config_cloud_base)"
   if [ -n "$cbase" ] && [ -d "$cbase" ]; then
-    # Drive IS mounted but the project folder doesn't exist — typically a *.wird.cool
-    # site whose backups belong under the FINAL client-domain folder in LIVE_WEB.
+    # Drive IS mounted but the project folder doesn't exist (renamed, or a typo).
     log_warn "  cloud skipped — project folder not found in Drive:"
     log_warn "    $(client_project_dir "$client")"
     log_warn "  Point it at the right LIVE_WEB folder: mandos client edit $client"

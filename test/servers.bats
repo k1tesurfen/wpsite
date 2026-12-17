@@ -308,19 +308,6 @@ K() { printf '%s/ksk.de/100_Backup' "$DRIVE"; }
   [ "$status" -eq 0 ]; [ "$(folder $ID_A)" = ksk-2022 ]
 }
 
-# --- Drive folder switch ---------------------------------------------------------------------
-
-@test "domain change: a customer with several servers is never followed — only a hint" {
-  mkdir -p "$DRIVE/neu.de" "$(client_backup_dir web)/20260101_120000"
-  echo "SOURCE_HOME=https://neu.de" > "$(client_backup_dir web)/20260101_120000/meta.env"
-  run _backup_track_domain web 20260101_120000
-  [ "$status" -eq 0 ]; [[ "$output" == *"several servers"* ]]
-  [ "$(client_get web cloud_folder)" = ksk.de ]
-  mkdir -p "$(client_backup_dir solo)/20260101_120000"; echo "SOURCE_HOME=https://neu.de" > "$(client_backup_dir solo)/20260101_120000/meta.env"
-  _backup_track_domain solo 20260101_120000
-  [ "$(client_get solo cloud_folder)" = neu.de ]
-}
-
 # --- replica: names and address fixed at build ----------------------------------------------
 
 built() { # site stack [host]

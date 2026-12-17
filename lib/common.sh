@@ -652,9 +652,7 @@ client_docker_dir() { printf '%s/docker' "$(client_base "$1")"; }
 # ---------------------------------------------------------------------------
 
 # Global cloud root — now owned by mandos (its local config's cloud_base). Empty when
-# unset; every cloud operation then no-ops with a quiet skip. The per-client backup
-# folder resolution below (client_cloud_dir) still lives in wpsite: it's derived from
-# wpsite's own backup metadata (_cloud_domain_from_meta).
+# unset; every cloud operation then no-ops with a quiet skip.
 config_cloud_base() { _mandos cloud base 2>/dev/null || true; }
 
 # Rolling retention is a FIXED team-wide policy: keep the newest 5 non-permanent
@@ -666,7 +664,7 @@ config_keep_backups() { printf '%s' "$WPSITE_KEEP_BACKUPS"; }
 client_keep_backups() { printf '%s' "$WPSITE_KEEP_BACKUPS"; }
 
 # Production domain (host only, no proto/path/port/www) from a backup's meta.env
-# SOURCE_HOME — the default cloud subfolder name. Empty if none yet. Scans backups
+# SOURCE_HOME — for reports and display only, NEVER for a folder on the Drive. Empty if none yet. Scans backups
 # newest→oldest and uses the first with a valid SOURCE_HOME, so an incomplete newest
 # backup (interrupted run, no meta.env) doesn't hide the domain earlier runs recorded.
 _cloud_domain_from_meta() { # client
@@ -733,7 +731,9 @@ WPSITE_CLOUD_BACKUP_SUBDIR="100_Backup"
 #   2. mandos's cloud_folder — just the folder NAME under cloud_base (PORTABLE: resolves
 #      against each colleague's own cloud_base). It belongs to the CUSTOMER, so two servers
 #      of one customer share it — which is why each has its own backup_folder below it.
-#   3. the production domain derived from meta.env (_cloud_domain_from_meta).
+# Nothing else. The folder is ALWAYS set by hand in mandos, never worked out from a domain:
+# a relaunch server runs on a staging domain, and a domain can move to another server. No
+# folder set = no Drive backups, and wpsite says so (_cloud_missing_folder).
 # backup_folder (wpsite's registry): the server's own folder inside 100_Backup, set when it
 # is registered or moved (`wpsite move-backups`). Unset = directly in 100_Backup (the old
 # layout). It is ONLY ever read from the registry, never derived from a name — so a rename
@@ -759,7 +759,6 @@ client_cloud_root() { # client
   base="$(config_cloud_base)"
   [ -n "$base" ] || return 0
   folder="$(client_get "$1" cloud_folder)"
-  [ -n "$folder" ] || folder="$(_cloud_domain_from_meta "$1")"
   [ -n "$folder" ] || return 0
   printf '%s/%s/%s' "${base%/}" "$folder" "$WPSITE_CLOUD_BACKUP_SUBDIR"
 }
@@ -771,6 +770,14 @@ client_cloud_dir() { # client
   [ -n "$root" ] || return 0
   folder="$(client_backup_folder "$1")" || return 0     # unknown → no cloud dir at all
   printf '%s%s' "$root" "${folder:+/$folder}"
+}
+
+# True (with a warning) when the cloud is on but nobody has set this client's Drive folder.
+_cloud_missing_folder() { # client
+  [ -n "$(config_cloud_base)" ] || return 1
+  [ -z "$(wclient_get "$1" cloud_dir)" ] && [ -z "$(client_get "$1" cloud_folder)" ] || return 1
+  log_warn "$1: no Drive folder set in mandos — its backups stay on this Mac only."
+  log_warn "  Set the customer's project folder: mandos.app → the client → Bearbeiten → Cloud-Projektordner"
 }
 
 # The folder that must already exist before wpsite writes: the PROJECT folder (the parent

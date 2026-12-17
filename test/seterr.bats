@@ -147,9 +147,9 @@ cstrict() {
   [ "$status" -eq 0 ]; [[ "$output" == *__REACHED__* ]]
 }
 
-@test "_backup_track_domain: bare statement safe (no cloud_base / unpinned)" {
+@test "_backup_post_cloud: bare statement safe without a Drive folder" {
   command -v yq >/dev/null 2>&1 || skip "yq not installed"
-  cstrict '_backup_track_domain acme 20260101_120000'
+  cstrict '_backup_post_cloud acme 20260101_120000'
   [ "$status" -eq 0 ]; [[ "$output" == *__REACHED__* ]]
 }
 

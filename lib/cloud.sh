@@ -155,6 +155,7 @@ _cloud_rename() { # client oldid newid
 _cloud_sync_client() { # client [dry]
   local client="$1" dry="${2:-0}"
   cloud_guard "$client" || return 1
+  if _cloud_missing_folder "$client"; then return 0; fi
   if ! cloud_available "$client"; then
     log_warn "$client: cloud not configured/mounted — skipping."
     return 0

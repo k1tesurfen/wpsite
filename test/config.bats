@@ -161,10 +161,9 @@ clients:
   acme:
     ssh: u@a
     wp_root: /var/www/a
+    cloud_folder: acme-corp.com
 YAML
   WPSITE_CONFIG="$cfg"
-  local d; d="$(client_backup_dir acme)/20260101_120000"; mkdir -p "$d"
-  echo "SOURCE_HOME=https://acme-corp.com/" > "$d/meta.env"
 
   run client_cloud_dir acme
   [ "$output" = "$BATS_TEST_TMPDIR/cloud/acme-corp.com/100_Backup" ]
@@ -180,16 +179,18 @@ YAML
   [ "$status" -eq 0 ]
 }
 
-@test "client_cloud_dir: default is <cloud_base>/<domain>/100_Backup" {
+@test "client_cloud_dir: never derived from the domain a backup recorded" {
   local d
+  local cfg="$BATS_TEST_TMPDIR/cl.yml"
+  printf 'base_dir: %s\ncloud_base: %s\nclients:\n  acme:\n    ssh: u@a\n    wp_root: /v\n' "$BATS_TEST_TMPDIR/root" "$BATS_TEST_TMPDIR/cloud" > "$cfg"
+  WPSITE_CONFIG="$cfg"
   d="$(client_backup_dir acme)/20260101_120000"
   mkdir -p "$d"
   echo "SOURCE_HOME=https://www.acme-corp.com/foo" > "$d/meta.env"
   run client_cloud_dir acme
-  [ "$output" = "$HOME/wpsite-cloud/acme-corp.com/100_Backup" ]
-  run _cloud_domain_from_meta acme
+  [ -z "$output" ]
+  run _cloud_domain_from_meta acme          # still there, for the reports
   [ "$output" = "acme-corp.com" ]
-  rm -rf "$(client_base acme)"
 }
 
 @test "_valid_site_name accepts dns-safe names, rejects others" {
