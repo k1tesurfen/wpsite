@@ -30,7 +30,7 @@ for _f in "$WPSITE_ROOT"/lib/cmd_*.sh; do
 done
 unset _f
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 
 usage() {
   cat >&2 <<EOF
