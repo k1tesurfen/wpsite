@@ -92,3 +92,29 @@ setup() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"No review found"* ]]
 }
+
+# The capture script itself needs a browser (integration-only), but what makes the shots
+# show the real page must not quietly go missing (pgggmbh, Dec 2026: every image below
+# the first screen and every MP4 was blank).
+@test "_SHOT_JS: scrolls, waits for images/fonts, finishes animations, Firefox, freezes videos" {
+  [[ "$_SHOT_JS" == *"window.scrollTo(0, y)"* ]]                 # scroll reveals + lazy images
+  [[ "$_SHOT_JS" == *"document.images"* && "$_SHOT_JS" == *"document.fonts.ready"* ]]
+  [[ "$_SHOT_JS" == *'animations: "disabled"'* ]]
+  [[ "$_SHOT_JS" == *'reducedMotion: "reduce"'* ]]
+  [[ "$_SHOT_JS" == *': "firefox"'* ]]                           # Chromium has no H.264
+  [[ "$_SHOT_JS" == *"v.pause()"* ]]                             # same video frame before/after
+  [[ "$_SHOT_JS" != *"'"* ]]                                     # single-quoted in bash
+}
+
+@test "_capture_shots: passes the settle cap and the browser into the container" {
+  _shot_image_ensure() { return 0; }
+  docker() {
+    case "$1" in
+      inspect) echo 172.18.0.3 ;;
+      run) printf '%s\n' "$@" > "$BATS_TEST_TMPDIR/run.args"; cat >/dev/null ;;
+    esac
+  }
+  WPSITE_SHOT_SETTLE_MS=5000 _capture_shots "$BATS_TEST_TMPDIR/out" acme.test "" "home|http://acme.test/"
+  grep -qx 'SETTLE_MS=5000' "$BATS_TEST_TMPDIR/run.args"
+  grep -qx 'SHOT_BROWSER=firefox' "$BATS_TEST_TMPDIR/run.args"
+}

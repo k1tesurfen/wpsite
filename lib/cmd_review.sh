@@ -117,15 +117,65 @@ _specs_hosts() { # specs...
 # Playwright API script (run via `node -e`): read "slug|url" specs from stdin, and for
 # each — navigate, inject CSS hiding the DISMISS selectors (consent banners; the rule
 # persists so late-injected banners are hidden too), settle, full-page screenshot to
-# /out/<slug>.png. One reused browser. Single-quoted: no shell interpolation.
+# /out/<slug>.png. One reused browser. Single-quoted: no shell interpolation (so: no
+# single quotes inside the JS).
+#
+# "Settle" is what makes the shots show the real page (pgggmbh, Dec 2026: every image
+# below the first screen was blank). Our themes reveal content on SCROLL — Greyd's
+# `animate-when-almost-visible`, lazy `data-src` images — and a fullPage screenshot never
+# scrolls, so waiting longer changes nothing. Per page, before and after alike:
+#   1. scroll down in steps of 80 % of the viewport, so every scroll/IntersectionObserver
+#      reveal and lazy load fires, then back to the top;
+#   2. wait until the network is idle, every <img> has loaded and the fonts are ready —
+#      no fixed sleep, capped by WPSITE_SHOT_SETTLE_MS (slow stacks get the time they
+#      need, fast sites stay fast);
+#   3. `animations: "disabled"` on the screenshot finishes CSS animations/transitions,
+#      so nothing is caught half faded in;
+#   4. the context asks for reduced motion (themes that honour it skip their animations);
+#   5. every <video> is paused at the same moment (1 s in), so before and after match.
+# The browser is FIREFOX (WPSITE_SHOT_BROWSER): Playwright's Chromium has no H.264, so
+# every MP4 stayed a blank box (pgggmbh's header video; canPlayType "" / error 4) —
+# Firefox and WebKit in the same image play it. Sliders/carousels may still show different
+# slides before vs after — accepted, the screenshots are reviewed by a human.
 _SHOT_JS='
-const { chromium } = require("playwright");
+const playwright = require("playwright");
 const fs = require("fs");
 const dismiss = (process.env.DISMISS || "").split(/\s+/).filter(Boolean);
+const settleMs = parseInt(process.env.SETTLE_MS || "20000", 10);
+const engine = ["firefox", "chromium", "webkit"].includes(process.env.SHOT_BROWSER) ? process.env.SHOT_BROWSER : "firefox";
 const specs = fs.readFileSync(0, "utf8").split("\n").map(l => l.trim()).filter(Boolean);
+const capped = (p, ms) => Promise.race([p, new Promise(r => setTimeout(r, ms))]);
+async function settle(page) {
+  const until = Date.now() + settleMs;
+  const left = () => Math.max(500, until - Date.now());
+  await capped(page.evaluate(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const step = Math.max(200, Math.floor(window.innerHeight * 0.8));
+    for (let y = 0; y < document.documentElement.scrollHeight && y < 60000; y += step) {
+      window.scrollTo(0, y); await sleep(250);
+    }
+    window.scrollTo(0, document.documentElement.scrollHeight); await sleep(400);
+  }), left()).catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout: left() }).catch(() => {});
+  await capped(page.evaluate(async () => {
+    const pending = [...document.images].filter(i => !i.complete);
+    await Promise.all(pending.map(i => new Promise(r => { i.addEventListener("load", r); i.addEventListener("error", r); })));
+    if (document.fonts) await document.fonts.ready;
+  }), left()).catch(() => {});
+  await capped(page.evaluate(async () => {
+    const vs = [...document.querySelectorAll("video")];
+    await Promise.all(vs.map(v => new Promise(r => {
+      try { v.pause(); v.addEventListener("seeked", r, { once: true }); v.currentTime = Math.min(1, (v.duration || 2) / 2); setTimeout(r, 3000); }
+      catch (e) { r(); }
+    })));
+  }), left()).catch(() => {});
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  await page.waitForTimeout(800);
+}
 (async () => {
-  const browser = await chromium.launch({ args: ["--no-sandbox"] });
-  const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+  const browser = await playwright[engine].launch(engine === "chromium" ? { args: ["--no-sandbox"] } : {});
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  const page = await ctx.newPage();
   for (const line of specs) {
     const i = line.indexOf("|"); if (i < 0) continue;
     const slug = line.slice(0, i), url = line.slice(i + 1);
@@ -135,8 +185,8 @@ const specs = fs.readFileSync(0, "utf8").split("\n").map(l => l.trim()).filter(B
         const css = dismiss.map(s => s + "{display:none !important;visibility:hidden !important}").join("");
         await page.addStyleTag({ content: css }).catch(() => {});
       }
-      await page.waitForTimeout(1500);
-      await page.screenshot({ path: "/out/" + slug + ".png", fullPage: true });
+      await settle(page);
+      await page.screenshot({ path: "/out/" + slug + ".png", fullPage: true, animations: "disabled", timeout: 60000 });
       console.log("  shot: " + slug);
     } catch (e) { console.log("  shot FAILED: " + slug); }
   }
@@ -164,7 +214,7 @@ _capture_shots() { # outdir hosts dismiss specs...
   # at the global install). DISMISS + the script travel as env so quoting stays sane.
   printf '%s\n' "$@" | docker run -i --rm \
     --network "$WPSITE_PROXY_NET" "${add_hosts[@]}" \
-    -e DISMISS="$dismiss" -e SHOT_JS="$_SHOT_JS" \
+    -e DISMISS="$dismiss" -e SETTLE_MS="${WPSITE_SHOT_SETTLE_MS:-20000}" -e SHOT_BROWSER="${WPSITE_SHOT_BROWSER:-firefox}" -e SHOT_JS="$_SHOT_JS" \
     -v "$outdir":/out "$WPSITE_SHOT_IMAGE" \
     sh -c 'NODE_PATH=$(npm root -g) node -e "$SHOT_JS"'
 }
