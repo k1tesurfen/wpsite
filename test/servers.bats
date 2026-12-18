@@ -154,7 +154,7 @@ K() { printf '%s/ksk.de/100_Backup' "$DRIVE"; }
   _cloud_sync_client ksk-2022; _cloud_sync_client web
   [ "$(ls "$(K)/ksk-2022" | wc -l | tr -d ' ')" = 7 ]; [ "$(ls "$(K)/ksk-2026" | wc -l | tr -d ' ')" = 3 ]
   _backup_autoprune ksk-2022; _cloud_sync_client ksk-2022; _cloud_sync_client web
-  [ "$(_local_backup_ids ksk-2022 | wc -l | tr -d ' ')" = 5 ]
+  [ "$(_local_backup_ids ksk-2022 | wc -l | tr -d ' ')" = 1 ]          # retention 1
   [ "$(_local_backup_ids web | wc -l | tr -d ' ')" = 3 ]
   [ "$(_cloud_backup_ids web | head -1)" = 20260201_120000 ]
   [ "$(basename "$(latest_backup_dir ksk-2022)")" = 20260107_120000 ]
@@ -190,7 +190,7 @@ K() { printf '%s/ksk.de/100_Backup' "$DRIVE"; }
   wclient_register web
   local i; for i in 1 2 3 4 5 6; do both solo 2026010${i}_120000; done
   run cmd_prune --all --yes
-  [ "$status" -ne 0 ]; [ "$(_local_backup_ids solo | wc -l | tr -d ' ')" = 5 ]
+  [ "$status" -ne 0 ]; [ "$(_local_backup_ids solo | wc -l | tr -d ' ')" = 1 ]
   run _cloud_sync_all; [ "$status" -ne 0 ]; [[ "$output" == *"solo: already in sync"* ]]
 }
 

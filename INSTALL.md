@@ -258,4 +258,5 @@ Notes:
   colleague runs `mandos client setup-key <client>`, which creates their key and installs it on
   that server (the password prompt). Authorize/revoke a person by adding/removing their key on
   the servers.
-- Retention is fixed at **5 backups** per client; nobody needs to configure it.
+- Retention is fixed at **1 backup** per client (the one the replica is built from); nobody
+  needs to configure it. `--persist` keeps one on purpose.

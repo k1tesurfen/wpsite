@@ -2,7 +2,8 @@
 # wpsite apply <client> — run the (locally-rehearsed) upgrade ON PRODUCTION, in place.
 # NEVER copies replica data back; it re-runs the same WP-CLI updates against the live
 # site, after taking a WP Staging Pro backup as the rollback point (restorable from
-# wp-admin; a verified copy goes to Drive). Our OWN full backup runs only with
+# wp-admin; a verified copy goes to the Drive folder — ONLY there — and the server's copy
+# is deleted when the run ends live and healthy). Our OWN full backup runs only with
 # --no-wpstg — the user's decision (Dec 2026): the .wpstg covers DB + all files incl.
 # media, and the rehearsal cycle already holds a recent own backup for diagnosis.
 # Heavily guarded: typed confirmation, a terminal, one client at a time. Rollback is
@@ -478,7 +479,7 @@ _apply_preflight_plan() { # client ssh_target wp_root
 # test mail, write whatever reports exist, and say clearly what happened.
 _AP_FINISHED=0; _AP_MAINT=0; _AP_UPDATES_DONE=0; _AP_OK=1; _AP_RC=1; _AP_HELD=""; _APPLY_MAIL_NOTE=""
 _AP_CLIENT=""; _AP_T=""; _AP_ROOT=""; _AP_DIR=""; _AP_STAMP=""; _AP_BACKUP=""; _AP_CORE_BEFORE=""
-_AP_WPSTG=""
+_AP_WPSTG=""; _AP_WPSTG_SERVER=""                     # Drive copy; server copy: kept|deleted|NOT deleted
 
 _apply_step_hook() { _prod_maintenance_refresh "$_AP_T" "$_AP_ROOT" >/dev/null 2>&1 || true; }
 
@@ -504,7 +505,7 @@ _apply_arm() { # client ssh_target wp_root
   _AP_CLIENT="$1"; _AP_T="$2"; _AP_ROOT="$3"
   _AP_FINISHED=0; _AP_MAINT=0; _AP_UPDATES_DONE=0; _AP_OK=1; _AP_RC=1
   _AP_DIR=""; _AP_STAMP=""; _AP_BACKUP=""; _AP_CORE_BEFORE=""; _AP_HELD=""; _APPLY_MAIL_NOTE=""
-  _AP_WPSTG=""
+  _AP_WPSTG=""; _AP_WPSTG_SERVER=""
   trap _apply_exit_trap EXIT
   trap _apply_signal_trap INT TERM
 }
@@ -625,6 +626,20 @@ _apply_finish() { # normal|abort
     mail="skipped (site does not boot)"
   fi
 
+  # 3b) The WP Staging backup on the server: its copy is in the Drive folder, so it is
+  # deleted — but only when the run ends LIVE with every checked page fine (or production
+  # was never touched). Otherwise it stays there: the one-click restore in wp-admin.
+  case "${_AP_WPSTG:-}" in
+    /*)
+      if { [ "$state" = live ] && [ "$live" = ok ]; } || [ "$state" = untouched ]; then
+        if _wpstg_remove_from_server "$t" "$root" "$_AP_WPSTG"; then _AP_WPSTG_SERVER="deleted"
+        else _AP_WPSTG_SERVER="NOT deleted (see above)"; fi
+      else
+        _AP_WPSTG_SERVER="kept"
+        log_warn "  The WP Staging backup stays on the server (the run did not end live and healthy) — restore it in wp-admin → WP Staging → Backups if needed; the next apply replaces it."
+      fi ;;
+  esac
+
   # 4) Reports from whatever exists.
   if [ -n "$dir" ] && [ -f "$dir/plugins.before.csv" ]; then
     if [ ! -s "$dir/plugins.after.csv" ] && [ "$boots" = 1 ]; then
@@ -655,6 +670,12 @@ _apply_finish() { # normal|abort
     problems) live_txt="PROBLEMS — $(grep -c '^broken' "$dir/verify.compare.txt" 2>/dev/null || grep -vc '^ok' "$dir/verify.txt") page(s) worked before and don't now (see verify.compare.txt)" ;;
     *)        live_txt="$live" ;;
   esac
+  local wpstg_txt=""
+  case "$_AP_WPSTG_SERVER" in
+    deleted) wpstg_txt=" — deleted from the server" ;;
+    kept)    wpstg_txt=" — also still on the server (restore in wp-admin)" ;;
+    ?*)      wpstg_txt=" — server copy $_AP_WPSTG_SERVER" ;;
+  esac
   local summary rollback="${_AP_BACKUP:-}"
   # No own backup (the default since Dec 2026) → the WP Staging backup is the rollback.
   if [ -z "$rollback" ]; then
@@ -664,7 +685,7 @@ _apply_finish() { # normal|abort
     "$([ "$mode" = normal ] && echo "run completed" || echo "APPLY INCOMPLETE — aborted")" \
     "$end_txt" "$live_txt" "$mail" "${_APPLY_MAIL_NOTE:-}$([ -n "${_APPLY_MAIL_TO:-}" ] && [ "$mail" != skipped ] && echo " → $_APPLY_MAIL_TO")" \
     "$([ "$_AP_UPDATES_DONE" = 1 ] && { [ "$_AP_OK" = 1 ] && echo ok || echo "with problems (see update.log)"; } || echo "not completed")" \
-    "$rollback" "${_AP_WPSTG:-(none taken)}")"
+    "$rollback" "${_AP_WPSTG:-(none taken)}$wpstg_txt")"
   printf '%s\n' "$summary" >&2
   [ -n "$dir" ] && printf '%s\n' "$summary" >> "$dir/report.txt"
   [ -n "$dir" ] && log_info "Report: $dir/report.txt   WP-CLI log: $dir/update.log"
@@ -676,7 +697,13 @@ _apply_finish() { # normal|abort
     [ "$mode" = abort ] && log_error "APPLY INCOMPLETE — see the final check above."
     [ "$mode" = normal ] && log_error "Production apply finished WITH PROBLEMS — see the final check above."
     [ -s "$dir/plugins.reconcile.txt" ] && log_error "Plugin activation problems: $dir/plugins.reconcile.txt"
-    case "$_AP_WPSTG" in /*) log_error "Fastest rollback: restore the WP Staging backup in wp-admin → WP Staging → Backups (copy: $_AP_WPSTG)." ;; esac
+    case "$_AP_WPSTG" in /*)
+      if [ "$_AP_WPSTG_SERVER" = deleted ]; then
+        log_error "Rollback if needed: upload $_AP_WPSTG in wp-admin → WP Staging → Backups, then restore it."
+      else
+        log_error "Fastest rollback: restore the WP Staging backup in wp-admin → WP Staging → Backups (copy: $_AP_WPSTG)."
+      fi ;;
+    esac
     [ -n "$_AP_BACKUP" ] && log_error "Manual rollback: restore $_AP_BACKUP (db.sql + prior versions from plugins.before.csv)."
     _AP_RC=1
   fi
@@ -741,7 +768,7 @@ cmd_apply() {
   log_warn "This UPGRADES PRODUCTION for '$(client_label "$client")' ($ssh_target:$wp_root)."
   log_warn "It is irreversible."
   if [ "$wpstg" = 1 ]; then
-    log_warn "First a WP Staging backup (the rollback point): EVERY existing .wpstg on the server is deleted, one new one is kept."
+    log_warn "First a WP Staging backup (the rollback point): EVERY existing .wpstg on the server is deleted, the new one goes to the Drive folder — and is deleted from the server once the run ends live and healthy."
   else
     log_warn "WITHOUT a WP Staging backup (--no-wpstg) — no wp-admin restore point; a full own backup is taken instead."
   fi

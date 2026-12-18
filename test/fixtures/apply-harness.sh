@@ -24,6 +24,7 @@ _backup_one_client() { _fi_call "backup" || return 1; mkdir -p "$(client_backup_
 # preflight probe / a failing restore point are injected like every other call.
 _wpstg_preflight() { if _fi_call "wpstg preflight"; then _pf_ok "WP Staging ok"; else _pf_fail "WP Staging probe failed"; fi; }
 _wpstg_backup_client() { _fi_call "wpstg backup" || return 1; _WPSTG_RESULT="/drive/acme.wpstg"; return 0; }
+_wpstg_remove_from_server() { _fi_call "wpstg remove" || { log_error "  WP Staging backup NOT deleted from the server"; return 1; }; return 0; }
 
 # Count this call; fail it if it's the chosen one.
 _fi_call() {

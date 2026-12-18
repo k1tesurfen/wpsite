@@ -2,7 +2,7 @@
 # wpsite prune [<client>|--all] [<backup-id>] [--keep N] [--older-than Nd] [--dry-run] [--yes]
 #
 # Delete backups. Two forms:
-#   wpsite prune <client>            rolling retention: keep newest 5 (fixed team
+#   wpsite prune <client>            rolling retention: keep the newest 1 (fixed team
 #   wpsite prune --all               policy), skipping -permanent backups.
 #   wpsite prune <client> <id>       delete THAT backup — even if permanent.
 # --keep N / --older-than are explicit one-off overrides; they don't change the
@@ -126,7 +126,7 @@ cmd_prune() {
     return
   fi
 
-  # Default policy: rolling retention (fixed team policy — newest 5 per client).
+  # Default policy: rolling retention (fixed team policy — the newest 1 per client).
   local default_keep=0
   [ -z "$keep" ] && [ -z "$older_days" ] && default_keep=1
 

@@ -16,8 +16,8 @@
 # per-machine — do not share it.
 base_dir: ~/websites
 
-# Retention is a FIXED team-wide policy: the newest 5 non-permanent backups per
-# client are kept (older ones auto-pruned locally + in the cloud). It is deliberately
+# Retention is a FIXED team-wide policy: the newest non-permanent backup per
+# client is kept (the one the replica is built from) (older ones auto-pruned locally + in the cloud). It is deliberately
 # NOT configurable. To keep a backup indefinitely, persist it (`wpsite backup --persist`
 # or `wpsite backup persist <client> <id>`), which exempts it from the rotation.
 

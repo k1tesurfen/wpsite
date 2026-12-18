@@ -97,8 +97,8 @@ never propagated.
 - If someone reports *"no clients / team config unreachable"*, their **Google Drive isn't
   mounted** — the client definitions live there. Client edits also refuse to write when
   Drive is unmounted (so nothing is silently written to the wrong place).
-- **Retention is fixed at 5 backups** per client and is not configurable; `--persist`
-  exempts a backup from the rotation.
+- **Retention is fixed at 1 backup** per client (the newest — what the replica is built
+  from) and is not configurable; `--persist` exempts a backup from the rotation.
 
 ## Lifecycle model (important vocabulary)
 

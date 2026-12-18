@@ -116,15 +116,15 @@ setup() {
   [ "$output" = "$HOME/wpsite-cloud" ]
 }
 
-@test "keep_backups: fixed constant of 5, not configurable" {
+@test "keep_backups: fixed constant of 1, not configurable" {
   # Retention is a fixed team policy — config values are ignored, even a per-client
   # keep_backups (baker: 6 in the fixture) or a global one.
   run config_keep_backups
-  [ "$output" = "5" ]
+  [ "$output" = "1" ]
   run client_keep_backups baker
-  [ "$output" = "5" ]
+  [ "$output" = "1" ]
   run client_keep_backups acme
-  [ "$output" = "5" ]
+  [ "$output" = "1" ]
 }
 
 @test "client_cloud_dir: explicit override is used verbatim" {
@@ -222,5 +222,5 @@ YAML
 @test "keep_backups fixed: config values in the fixture are ignored" {
   # (defends the constant even if someone re-adds a keep_backups key anywhere)
   run config_keep_backups
-  [ "$output" = "5" ]
+  [ "$output" = "1" ]
 }

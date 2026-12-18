@@ -7,14 +7,19 @@
 # Staging backup restores from wp-admin alone — the way the team has always fixed a
 # broken site. So before apply touches production, there must be one.
 #
-# The model (the user's rules, not tunables):
-#   * ONE .wpstg on production, ever. Hostings are small, so EVERY .wpstg in WP Staging's
-#     backups folder — hand-made ones included — is deleted BEFORE a new one is created
-#     (there may not be room for two). The new one stays on the server, ready to restore.
-#   * ONE downloaded copy: Drive <project>/100_Backup/wp-staging/ when the client's cloud
-#     folder is available (then nothing stays local), otherwise <client>/wp-staging/.
-#     The wp-staging/ subfolder is invisible to `backup sync`/prune — their mirror scope
-#     is the YYYYMMDD_HHMMSS folder pattern only.
+# The model (the user's rules, not tunables — Dec 2026):
+#   * ONE copy, in the Drive: <project>/100_Backup/wp-staging/, newest only. NEVER on this
+#     machine (only a transient download dir while it is verified). No reachable Drive
+#     folder → no WP Staging backup at all (and so no apply): nothing on the server is
+#     touched. The wp-staging/ subfolder is invisible to `backup sync`/prune — their
+#     mirror scope is the YYYYMMDD_HHMMSS folder pattern only.
+#   * NO .wpstg left on production afterwards. Hostings are small, so EVERY .wpstg in WP
+#     Staging's backups folder — hand-made ones included — is deleted BEFORE a new one is
+#     created (there may not be room for two). The new one is deleted once its copy is in
+#     the Drive folder: `backup --wpstg` right away; apply only when the run ends LIVE and
+#     every checked page is fine (_wpstg_remove_from_server from _apply_finish) — until
+#     then it stays on the server for a one-click restore in wp-admin. A run that ends
+#     broken keeps it there. Not waiting for Drive to finish uploading is deliberate.
 #
 # Mechanics (WP Staging Pro ≥ 6.x, verified on buymysite with 6.19.0):
 #   `wp wpstg backupCreate storages=local-storage` only QUEUES a job and prints its id
@@ -52,6 +57,17 @@ _wpstg_local_dir() { printf '%s/%s' "$(client_base "$1")" "$WPSITE_WPSTG_SUBDIR"
 _wpstg_cloud_dir() { # client — empty when the client has no cloud folder
   local c; c="$(client_cloud_dir "$1")"
   [ -n "$c" ] && printf '%s/%s' "$c" "$WPSITE_WPSTG_SUBDIR"
+  return 0
+}
+
+# Why the backup can't go to the Drive (empty = it can). The copy lives ONLY there.
+_wpstg_cloud_reason() { # client
+  local c; c="$(client_cloud_dir "$1" 2>/dev/null || true)"
+  if [ -z "$c" ]; then
+    printf 'no Drive folder for this client (set its cloud_folder in mandos)'
+  elif ! cloud_available "$1"; then
+    printf 'Drive folder not reachable (%s) — is Google Drive mounted?' "$(client_project_dir "$1" 2>/dev/null || printf '%s' "$c")"
+  fi
   return 0
 }
 
@@ -163,15 +179,20 @@ _wpstg_unavailable_reason() {
   return 0
 }
 
-# Size of the downloaded copy we already hold (cloud first, then local), in KB; empty if none.
+# Size of the copy we already hold (the Drive folder; an older wpsite's local copy as a
+# fallback), in KB; empty if none. It is the space estimate whenever the server has no
+# .wpstg — the normal case now that it is deleted there. The file's SIZE, not `du`: a
+# Drive file kept online-only occupies no blocks here, and du would say 0.
 _wpstg_stored_kb() { # client
-  local d f kb=""
+  local d f b
   for d in "$(_wpstg_cloud_dir "$1")" "$(_wpstg_local_dir "$1")"; do
     [ -n "$d" ] && [ -d "$d" ] || continue
     for f in "$d"/*.wpstg; do
       [ -f "$f" ] || continue
-      kb="$(du -k "$f" 2>/dev/null | cut -f1 || true)"
-      [ -n "$kb" ] && { printf '%s' "$kb"; return 0; }
+      # shellcheck disable=SC2012  # one known file; ls only stats it (wc would open it,
+      # which can make Drive download an online-only file)
+      b="$(ls -ln "$f" 2>/dev/null | awk '{print $5}' || true)"
+      [ -n "$b" ] && [ "$b" -gt 0 ] 2>/dev/null && { printf '%s' "$(( (b + 1023) / 1024 ))"; return 0; }
     done
   done
   return 0
@@ -201,6 +222,10 @@ _wpstg_space_check() { # client
 # apply's preflight line (read-only). Hard failure when no backup is possible.
 _wpstg_preflight() { # client ssh_target wp_root
   local reason space
+  reason="$(_wpstg_cloud_reason "$1")"
+  if [ -n "$reason" ]; then
+    _pf_fail "WP Staging backup impossible: $reason (apply without it: --no-wpstg)"; return 0
+  fi
   _wpstg_probe "$2" "$3"
   reason="$(_wpstg_unavailable_reason)"
   if [ -n "$reason" ]; then
@@ -369,18 +394,15 @@ _wpstg_download() { # ssh_target wp_root id dest
   printf '%s\n' "$names"
 }
 
-# Put the verified download where it belongs and enforce "newest one only". Cloud when
-# the client's project folder is there (then no local copy is kept), else local.
-# Sets _WPSTG_RESULT. Non-zero if the files couldn't be stored anywhere.
+# Put the verified download into the Drive folder and enforce "newest one only". The
+# Drive is the ONLY place a copy is kept: no reachable folder → non-zero, nothing stored
+# (callers check _wpstg_cloud_reason before anything on the server is touched, so this
+# is the race where Drive went away mid-run). Sets _WPSTG_RESULT.
 _wpstg_store() { # client incoming_dir names
-  local client="$1" src="$2" names="$3" dest f old cdir
-  cdir="$(_wpstg_cloud_dir "$client")"
-  if cloud_available "$client"; then
-    dest="$cdir"
-  else
-    dest="$(_wpstg_local_dir "$client")"
-    [ -n "$cdir" ] && log_warn "  cloud folder not reachable — keeping the WP Staging backup locally"
-  fi
+  local client="$1" src="$2" names="$3" dest f old reason
+  reason="$(_wpstg_cloud_reason "$client")"
+  [ -z "$reason" ] || { log_error "  cannot store the WP Staging backup: $reason"; return 1; }
+  dest="$(_wpstg_cloud_dir "$client")"
   mkdir -p "$dest" || { log_error "  cannot create $dest"; return 1; }
   while IFS= read -r f; do
     # Atomic on the Drive mount too: a half-copied file never carries the real name.
@@ -388,21 +410,47 @@ _wpstg_store() { # client incoming_dir names
       rm -f "$dest/.$f.tmp.$$"
       log_error "  could not store $f in $dest"; return 1
     fi
+    # What landed in the Drive folder is what was verified against the server — the
+    # server copy gets deleted on the strength of this file alone.
+    if [ "$(wc -c < "$dest/$f" | tr -d ' ')" != "$(wc -c < "$src/$f" | tr -d ' ')" ]; then
+      rm -f "$dest/$f"
+      log_error "  $f: the copy in $dest has the wrong size"; return 1
+    fi
   done <<< "$names"
-  # Retention 1: every other .wpstg in the target goes; so does a local copy once the
-  # cloud holds the backup ("only in the cloud when there is a cloud folder").
+  # Retention 1: every other .wpstg in the Drive folder goes, and any local copy an older
+  # wpsite kept in <client>/wp-staging/ (that folder only ever held .wpstg files).
   for old in "$dest"/*.wpstg "$dest"/.*.wpstg.tmp.*; do
     [ -e "$old" ] || continue
     printf '%s\n' "$names" | grep -qxF -- "$(basename "$old")" && continue
     rm -f "$old"
   done
-  if [ "$dest" = "$cdir" ]; then rm -rf "$(_wpstg_local_dir "$client")"; fi
+  rm -rf "$(_wpstg_local_dir "$client")"
   _WPSTG_RESULT="$dest/$(printf '%s\n' "$names" | head -1)"
   return 0
 }
 
-# The whole run: probe → space check → delete every old .wpstg → create → wait →
-# download + verify → store. Assumes ssh_setup_mux + _remote_wp_prepare were done.
+# Delete the WP Staging backup from production once its copy is in the Drive folder.
+# Deletes EVERY .wpstg there (the plugin's deleter — multipart pieces too): the rule is
+# "none left on production". Refuses when the Drive copy isn't there. Never fatal for the
+# caller's run; non-zero + an error line with the manual way when it didn't work.
+_wpstg_remove_from_server() { # ssh_target wp_root drive_copy
+  local t="$1" root="$2" copy="$3"
+  if [ -z "$copy" ] || [ ! -s "$copy" ]; then
+    log_error "  WP Staging backup NOT deleted from the server: no copy in the Drive folder (${copy:-none})"
+    return 1
+  fi
+  if _wpstg_delete_all "$t" "$root"; then
+    log_ok "  WP Staging backup deleted from the server (the copy is in the Drive folder)"
+    return 0
+  fi
+  log_error "  WP Staging backup NOT deleted from the server — delete it in wp-admin → WP Staging → Backups"
+  return 1
+}
+
+# The whole run: Drive check → probe → space check → delete every old .wpstg → create →
+# wait → download + verify → store in the Drive folder → (context backup) delete it from
+# the server. apply deletes it itself at the end of a healthy run.
+# Assumes ssh_setup_mux + _remote_wp_prepare were done.
 # Non-zero on ANY failure (apply refuses to continue).
 _wpstg_backup_client() { # client context(backup|apply)
   local client="$1" context="${2:-backup}" t root reason space job names name
@@ -410,6 +458,9 @@ _wpstg_backup_client() { # client context(backup|apply)
   _ssh_use_client "$client"
   t="$(client_get "$client" ssh)"; root="$(client_get "$client" wp_root)"
   [ -n "$t" ] && [ -n "$root" ] || { log_error "$client: no ssh / wp_root in mandos"; return 1; }
+  # The copy goes ONLY to the Drive — without it, touch nothing on the server.
+  reason="$(_wpstg_cloud_reason "$client")"
+  [ -z "$reason" ] || { log_error "$client: no WP Staging backup — $reason."; return 1; }
 
   _wpstg_probe "$t" "$root"
   reason="$(_wpstg_unavailable_reason)"
@@ -431,7 +482,7 @@ _wpstg_backup_client() { # client context(backup|apply)
   _wpstg_wait "$t" "$root" "$job" || return 1
   log_ok "  WP Staging backup created on the server"
 
-  _WPSTG_INCOMING="$(_wpstg_local_dir "$client")/.incoming.$$"
+  _WPSTG_INCOMING="$(client_base "$client")/.wpstg-incoming.$$"   # transient: verified, then into the Drive
   rm -rf "$_WPSTG_INCOMING"; mkdir -p "$_WPSTG_INCOMING" || { log_error "  cannot create $_WPSTG_INCOMING"; return 1; }
   if ! names="$(_wpstg_download "$t" "$root" "$_WPSTG_ID" "$_WPSTG_INCOMING")"; then
     rm -rf "$_WPSTG_INCOMING"; _WPSTG_INCOMING=""
@@ -443,7 +494,12 @@ _wpstg_backup_client() { # client context(backup|apply)
     return 1
   fi
   rm -rf "$_WPSTG_INCOMING"; _WPSTG_INCOMING=""
-  log_ok "WP Staging backup saved: $_WPSTG_RESULT"
-  log_info "  (also on the server — restore in wp-admin → WP Staging → Backups)"
+  log_ok "WP Staging backup saved in the Drive folder: $_WPSTG_RESULT"
+  if [ "$context" = apply ]; then
+    # apply deletes it from the server in _apply_finish — only once the run ends live.
+    log_info "  (stays on the server until the apply ends live — restore in wp-admin → WP Staging → Backups)"
+  else
+    _wpstg_remove_from_server "$t" "$root" "$_WPSTG_RESULT" || return 1
+  fi
   return 0
 }

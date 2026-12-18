@@ -30,6 +30,7 @@ setup() {
   _apply_preflight() { echo "PREFLIGHT" >> "$CALLS"; return 0; }   # own tests: preflight.bats
   # WP Staging restore point: own tests in wpstaging.bats
   _wpstg_backup_client() { echo "WPSTG" >> "$CALLS"; _WPSTG_RESULT="/drive/x.wpstg"; return 0; }
+  _wpstg_remove_from_server() { echo "WPSTG REMOVE $3" >> "$CALLS"; return 0; }
   # Safety net: nothing in these tests may ever reach a real server.
   wpsite_ssh() { printf 'SSH %s\n' "$*" >> "$CALLS"; return 0; }
   CALLS="$BATS_TEST_TMPDIR/calls"; : > "$CALLS"
@@ -439,4 +440,51 @@ _stub_network() {
   run _apply_finish abort
   [[ "$output" == *"Rollback:    the WP Staging backup (below)"* ]]
   [[ "$output" == *"WP Staging:  /drive/x.wpstg"* ]]
+}
+
+# The server's .wpstg: its copy is in the Drive folder, so a run that ends LIVE with every
+# checked page fine deletes it; anything else keeps it there for the one-click restore.
+@test "apply: a healthy run deletes the WP Staging backup from the server — after going live" {
+  _backup_one_client() { return 0; }
+  run apply_run acme
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  grep -q 'WPSTG REMOVE /drive/x.wpstg' "$CALLS"
+  [ "$(grep -nE 'maintenance OFF|WPSTG REMOVE' "$CALLS" | cut -d: -f2 | tr '\n' '|')" = "maintenance OFF|WPSTG REMOVE /drive/x.wpstg|" ]
+  [[ "$output" == *"WP Staging:  /drive/x.wpstg — deleted from the server"* ]]
+}
+
+@test "apply: site held behind the 503 → the WP Staging backup stays on the server" {
+  _backup_one_client() { return 0; }
+  curl() { echo 502; }
+  run apply_run acme
+  [ "$status" -ne 0 ]
+  ! grep -q 'WPSTG REMOVE' "$CALLS"
+  [[ "$output" == *"also still on the server"* ]]
+  [[ "$output" == *"Fastest rollback: restore the WP Staging backup in wp-admin"* ]]
+}
+
+@test "apply: live but a page broken by the apply → the WP Staging backup stays on the server" {
+  _backup_one_client() { return 0; }
+  _curl_phases '' '*kontakt*=404'
+  run apply_run acme
+  [ "$status" -ne 0 ]
+  grep -q 'maintenance OFF' "$CALLS"
+  ! grep -q 'WPSTG REMOVE' "$CALLS"
+}
+
+@test "apply: stopped before maintenance (production untouched) → deleted; the rollback hint says to upload it" {
+  _AP_CLIENT=acme; _AP_T=u@h; _AP_ROOT=/r; _AP_FINISHED=0; _AP_MAINT=0; _AP_DIR=""
+  _AP_WPSTG="/drive/x.wpstg"; _AP_BACKUP=""
+  run _apply_finish abort
+  [ "$status" -ne 0 ]
+  grep -q 'WPSTG REMOVE' "$CALLS"                         # production untouched → no reason to keep it there
+  [[ "$output" == *"upload /drive/x.wpstg in wp-admin"* ]]
+}
+
+@test "apply: deleting the server copy fails → reported, the run's result is unchanged" {
+  _backup_one_client() { return 0; }
+  _wpstg_remove_from_server() { echo "WPSTG REMOVE" >> "$CALLS"; log_error "  WP Staging backup NOT deleted from the server"; return 1; }
+  run apply_run acme
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"server copy NOT deleted"* ]]
 }

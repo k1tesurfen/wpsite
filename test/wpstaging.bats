@@ -4,10 +4,11 @@
 # wpsite_ssh runs there and _prod_wp emulates the plugin's WP-CLI surface (the probe /
 # delete `wp eval`s, backupCreate, status, the queue cron hook). Nothing reaches a server.
 #
-# The rules under test (the user's, Dec 2026): ONE .wpstg on production — every old one
-# (hand-made too) is deleted BEFORE a new one is created; ONE downloaded copy — in the
-# Drive project folder's 100_Backup/wp-staging/ when the cloud folder is there (nothing
-# local then), else <client>/wp-staging/; any failure → non-zero (apply aborts).
+# The rules under test (the user's, Dec 2026): every old .wpstg on production (hand-made
+# too) is deleted BEFORE a new one is created; ONE copy, ONLY in the Drive project folder's
+# 100_Backup/wp-staging/ — no reachable Drive folder → nothing happens on the server at all;
+# `backup --wpstg` then deletes the server's copy (apply does it at the end of a healthy
+# run, see apply.bats); any failure → non-zero (apply aborts).
 
 setup() {
   REPO="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
@@ -29,7 +30,9 @@ setup() {
   export WPSITE_WPSTG_POLL=0
   PRO=1; OLD_CLI=0; QUEUE_STATE=running; FREE_KB=10000000; JOB_RESULT=finish; RUNNING_POLLS=1; NEW_KB=40; KEEP_UNDELETABLE=""
   V6151=0                                          # 1 → behave like WP Staging Pro 6.15.1 (solid-unit)
-  CLOUD=""                                         # set → client_cloud_dir answers it
+  # A mounted Drive project folder by default (the copy can only go there); "" = none set.
+  CLOUD="$BATS_TEST_TMPDIR/drive/acme.example/100_Backup"; mkdir -p "$CLOUD"
+  DRIVE="$CLOUD/wp-staging"
   client_cloud_dir() { [ -n "$CLOUD" ] && printf '%s' "$CLOUD"; return 0; }
 
   wpsite_ssh() { shift; bash -c "$1"; }
@@ -139,40 +142,88 @@ _fake_status_old() {
 }
 _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wpstg"; head -c 10240 /dev/urandom > "$SRV/handmade_20261030.wpstg"; }
 
-@test "no cloud folder: old server backups deleted first, new one downloaded + verified into <client>/wp-staging, older local copy replaced" {
+@test "apply context: old server backups deleted first, new one downloaded + verified into the Drive folder only, and left on the server" {
   _old_server_backups
-  mkdir -p "$LOCAL"; echo old > "$LOCAL/previous.wpstg"
+  mkdir -p "$DRIVE"; echo old > "$DRIVE/older.wpstg"
+  echo keep > "$DRIVE/notes.txt"                         # not ours — never touched
   run _wpstg_backup_client acme apply
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-  # server: exactly the new backup is left
+  # server: exactly the new backup is left — apply deletes it at the end of a healthy run
   [ "$(ls "$SRV")" = "acme.example_20261213-120000_deadbeef.wpstg" ]
   # delete happened BEFORE create
   [ "$(grep -nE '^(delete|create)' "$CALLS" | cut -d: -f2 | cut -c1-6 | tr '\n' ' ')" = "delete create " ]
   grep -q -- '--storages=local-storage' "$CALLS"
   grep -q -- '--name=wpsite-apply-' "$CALLS"
-  # local: only the new, byte-identical copy; no half-download left behind
-  [ "$(ls -A "$LOCAL")" = "acme.example_20261213-120000_deadbeef.wpstg" ]
-  cmp "$LOCAL/acme.example_20261213-120000_deadbeef.wpstg" "$(_new_file)"
-}
-
-@test "cloud folder available: stored ONLY in <project>/100_Backup/wp-staging (retention 1), local copy removed" {
-  mkdir -p "$BATS_TEST_TMPDIR/drive/acme.example/100_Backup/wp-staging"
-  CLOUD="$BATS_TEST_TMPDIR/drive/acme.example/100_Backup"
-  echo old > "$CLOUD/wp-staging/older.wpstg"
-  echo keep > "$CLOUD/wp-staging/notes.txt"                 # not ours — never touched
-  mkdir -p "$LOCAL"; echo old > "$LOCAL/previous.wpstg"
-  _wpstg_backup_client acme backup
-  [ "$(cd "$CLOUD/wp-staging" && ls -A | tr '\n' ' ')" = "acme.example_20261213-120000_deadbeef.wpstg notes.txt " ]
+  # Drive: only the new, byte-identical copy (retention 1); nothing local, no half-download
+  [ "$(cd "$DRIVE" && ls -A | tr '\n' ' ')" = "acme.example_20261213-120000_deadbeef.wpstg notes.txt " ]
+  cmp "$DRIVE/acme.example_20261213-120000_deadbeef.wpstg" "$(_new_file)"
   [ ! -e "$LOCAL" ]
-  [ "$_WPSTG_RESULT" = "$CLOUD/wp-staging/acme.example_20261213-120000_deadbeef.wpstg" ]
 }
 
-@test "cloud folder configured but Drive not mounted: falls back to local with a warning" {
-  CLOUD="$BATS_TEST_TMPDIR/not-mounted/acme.example/100_Backup"
+@test "backup context: stored in the Drive folder, then deleted from the server" {
+  _wpstg_backup_client acme backup
+  [ "$_WPSTG_RESULT" = "$DRIVE/acme.example_20261213-120000_deadbeef.wpstg" ]
+  [ -s "$_WPSTG_RESULT" ]
+  [ -z "$(ls -A "$SRV")" ]
+  [ "$(grep -cE '^delete' "$CALLS")" = 1 ]               # no old ones → only the cleanup delete
+}
+
+@test "a local copy left by an older wpsite is removed once the Drive holds the new one" {
+  mkdir -p "$LOCAL"; echo old > "$LOCAL/previous.wpstg"
+  _wpstg_backup_client acme apply
+  [ ! -e "$LOCAL" ]
+}
+
+@test "no Drive folder set for the client: fails and touches NOTHING on the server" {
+  _old_server_backups; CLOUD=""
+  run _wpstg_backup_client acme apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no Drive folder for this client"* ]]
+  [ "$(ls "$SRV" | wc -l | tr -d ' ')" = 2 ]
+  [ ! -s "$CALLS" ]                                      # not even a probe
+  [ ! -e "$LOCAL" ]
+}
+
+@test "Drive not mounted: fails and touches NOTHING on the server, nothing stored locally" {
+  _old_server_backups; CLOUD="$BATS_TEST_TMPDIR/not-mounted/acme.example/100_Backup"
   run _wpstg_backup_client acme backup
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Drive folder not reachable"* ]]
+  [ "$(ls "$SRV" | wc -l | tr -d ' ')" = 2 ]
+  [ ! -s "$CALLS" ]
+  [ ! -e "$LOCAL" ]
+}
+
+@test "Drive gone between the checks and the store: non-zero, the backup stays on the server" {
+  _wpstg_store() { log_error "  cannot store the WP Staging backup: Drive folder not reachable"; return 1; }
+  run _wpstg_backup_client acme backup
+  [ "$status" -ne 0 ]
+  [ -f "$(_new_file)" ]                                  # never deleted without a Drive copy
+  [ ! -e "$LOCAL" ]
+}
+
+@test "_wpstg_remove_from_server: refuses without the Drive copy, deletes with it" {
+  head -c 1024 /dev/urandom > "$SRV/x.wpstg"
+  run _wpstg_remove_from_server u@h /srv/acme "$DRIVE/missing.wpstg"
+  [ "$status" -ne 0 ]; [[ "$output" == *"NOT deleted"* ]]
+  [ -f "$SRV/x.wpstg" ]
+  mkdir -p "$DRIVE"; echo data > "$DRIVE/x.wpstg"
+  run _wpstg_remove_from_server u@h /srv/acme "$DRIVE/x.wpstg"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"cloud folder not reachable"* ]]
-  [ -f "$LOCAL/acme.example_20261213-120000_deadbeef.wpstg" ]
+  [ ! -e "$SRV/x.wpstg" ]
+}
+
+@test "_wpstg_remove_from_server: a file the server won't delete is reported, non-zero" {
+  head -c 1024 /dev/urandom > "$SRV/x.wpstg"; KEEP_UNDELETABLE="x.wpstg"
+  mkdir -p "$DRIVE"; echo data > "$DRIVE/x.wpstg"
+  run _wpstg_remove_from_server u@h /srv/acme "$DRIVE/x.wpstg"
+  [ "$status" -ne 0 ]; [[ "$output" == *"wp-admin"* ]]
+}
+
+@test "space estimate without a server copy: the Drive copy's size" {
+  mkdir -p "$DRIVE"; head -c 204800 /dev/urandom > "$DRIVE/prev.wpstg"
+  run _wpstg_stored_kb acme
+  [ "$output" = 200 ]
 }
 
 @test "WP Staging Pro not active: fails and deletes NOTHING on the server" {
@@ -202,11 +253,11 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
 }
 
 @test "job failed on the server: non-zero, the previous downloaded copy is kept" {
-  mkdir -p "$LOCAL"; echo old > "$LOCAL/previous.wpstg"; JOB_RESULT=fail
+  mkdir -p "$DRIVE"; echo old > "$DRIVE/previous.wpstg"; JOB_RESULT=fail
   run _wpstg_backup_client acme apply
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAILED on the server"* ]]
-  [ -f "$LOCAL/previous.wpstg" ]
+  [ -f "$DRIVE/previous.wpstg" ]
 }
 
 @test "WP Staging flags the backup as faulty: treated as a failure" {
@@ -216,13 +267,13 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
 }
 
 @test "corrupted download (checksum mismatch): non-zero, nothing stored, no partial file left" {
-  mkdir -p "$LOCAL"; echo old > "$LOCAL/previous.wpstg"
+  mkdir -p "$DRIVE"; echo old > "$DRIVE/previous.wpstg"
   wpsite_ssh() { shift; case "$1" in "cat "*) bash -c "$1" | tr 'a-f' 'b-g' ;; *) bash -c "$1" ;; esac; }
   NEW_KB=1
   run _wpstg_backup_client acme apply
   [ "$status" -ne 0 ]
   [[ "$output" == *"checksum mismatch"* || "$output" == *"bytes, the server has"* ]]
-  [ "$(ls -A "$LOCAL")" = "previous.wpstg" ]
+  [ "$(ls -A "$DRIVE")" = "previous.wpstg" ]
 }
 
 @test "no progress (loopback blocked): the queue is run from WP-CLI" {
@@ -245,6 +296,18 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
   ! grep -q '^delete' "$CALLS"                       # read-only
 }
 
+@test "preflight: no reachable Drive folder → hard failure, read-only" {
+  CLOUD="$BATS_TEST_TMPDIR/not-mounted/acme.example/100_Backup"; _PF_FAIL=0
+  _wpstg_preflight acme u@h /srv/acme 2>/dev/null
+  [ "$_PF_FAIL" = 1 ]
+  run _wpstg_preflight acme u@h /srv/acme
+  [[ "$output" == *"Drive folder not reachable"*"--no-wpstg"* ]]
+  CLOUD=""
+  run _wpstg_preflight acme u@h /srv/acme
+  [[ "$output" == *"no Drive folder for this client"* ]]
+  ! grep -qE '^(delete|create)' "$CALLS"
+}
+
 @test "preflight: no Pro → hard failure that names --no-wpstg" {
   PRO=0; _PF_FAIL=0
   _wpstg_preflight acme u@h /srv/acme 2>/dev/null
@@ -259,6 +322,8 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   ! grep -q OWN_BACKUP "$CALLS"
   grep -q -- '--name=wpsite-backup-' "$CALLS"
+  [ -f "$DRIVE/$(basename "$(_new_file)")" ]
+  [ -z "$(ls -A "$SRV")" ]                               # stored in the Drive → gone from the server
   run cmd_backup --all --wpstg;        [ "$status" -ne 0 ]; [[ "$output" == *"one client at a time"* ]]
   run cmd_backup acme --wpstg --light; [ "$status" -ne 0 ]; [[ "$output" == *"don't apply"* ]]
 }
@@ -277,19 +342,19 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
   grep -q '^create wpstg backup-create name=wpsite-apply-[0-9-]* storages=local-storage$' "$CALLS"   # no --quiet (it hides the id)
   [[ "$output" == *"(job wpsite-apply-"*"_6b1f9bfa6f8177.45967584)"* ]]
   [ "$(grep -c . "$POLLS")" -eq 4 ]                # 3 intermediate "isRunning": false polls were NOT taken as done
-  [ -f "$LOCAL/$(basename "$(_new_file)")" ]
+  [ -f "$DRIVE/$(basename "$(_new_file)")" ]
   ! grep -q UNEXPECTED "$CALLS"
 }
 
 @test "queue table says failed (old CLI has no failure message): fails at once, not at the timeout" {
   OLD_CLI=1; RUNNING_POLLS=99; QUEUE_STATE=failed
-  mkdir -p "$LOCAL"; echo old > "$LOCAL/previous.wpstg"
+  mkdir -p "$DRIVE"; echo old > "$DRIVE/previous.wpstg"
   run _wpstg_backup_client acme apply
   [ "$status" -ne 0 ]
   [[ "$output" == *"queue marks job"*"failed/canceled"* ]]
   [[ "$output" != *"did not finish within"* ]]
   [ "$(grep -c . "$POLLS")" -eq 1 ]                # caught on the first poll
-  [ -f "$LOCAL/previous.wpstg" ]
+  [ -f "$DRIVE/previous.wpstg" ]
 }
 
 @test "queue table unknown (no table yet / check didn't answer): keeps waiting, finishes normally" {
@@ -342,7 +407,7 @@ _old_server_backups() { head -c 20480 /dev/urandom > "$SRV/handmade_20260923.wps
   [[ "$output" == *"(job wpsite-apply-"*"_6b225a68032692.38106789)"* ]]
   [[ "$output" != *"lost track"* ]]
   [ "$(grep -c . "$POLLS")" -eq 13 ]               # the intermediate "isRunning": false step was NOT taken as done
-  [ -f "$LOCAL/$(basename "$(_new_file)")" ]
+  [ -f "$DRIVE/$(basename "$(_new_file)")" ]
   ! grep -q UNEXPECTED "$CALLS"
 }
 

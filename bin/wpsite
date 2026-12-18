@@ -47,10 +47,10 @@ Commands:
           --all       …back up every configured client, in sequence
           --light     …use blank placeholder media instead of real files (smaller)
           --persist   …mark the new backup permanent (exempt from rolling prune)
-          --wpstg     …INSTEAD, make a WP Staging Pro backup on the server (one is
-                      kept there; every older .wpstg is deleted first) and download
-                      it: Drive <project>/100_Backup/wp-staging/ when the client has
-                      a cloud folder, else <client>/wp-staging/ — newest one only
+          --wpstg     …INSTEAD, make a WP Staging Pro backup on the server (every
+                      older .wpstg there is deleted first), store it in the Drive
+                      folder <project>/100_Backup/wp-staging/ (newest one only, never
+                      local), then delete it from the server. Needs the Drive folder.
   backup sync [<client>]   Reconcile local backups with the cloud (cloud = truth;
           --all --dry-run   no arg / --all syncs every client)
   backup persist <client> <id> [--off]   Promote/demote an existing backup to permanent
@@ -102,9 +102,11 @@ Commands:
           --noreview      …skip taking screenshots & opening comparison page
   review  <client>    Re-open the latest upgrade comparison page in the browser
   apply   <client>    Run the rehearsed upgrade ON PRODUCTION: preflight → typed
-                      confirmation → WP Staging backup → fresh backup → maintenance →
-                      updates → final check (live pages + test mail) on EVERY exit.
-                      Irreversible — rehearse first. No WP Staging backup → no apply.
+                      confirmation → WP Staging backup (to Drive) → maintenance →
+                      updates → final check (live pages + test mail) on EVERY exit;
+                      ends live + healthy → the .wpstg is deleted from the server.
+                      Irreversible — rehearse first. No WP Staging backup in the
+                      Drive folder → no apply.
           --check         …run only the preflight (read-only; e.g. before a round)
           --no-wpstg      …apply WITHOUT the WP Staging Pro restore point
   maintenance <client> [off|status]   The maintenance lock apply sets on PRODUCTION:
@@ -115,7 +117,7 @@ Commands:
   redirect <sub> <client>   Manage .htaccess redirects on production (replaces the
                       Redirection plugin): list | add | import | migrate | remove
   destroy <site>      Remove a replica or dev site (containers + DB volume + files)
-  prune   <client>    Delete old backups from local + cloud (default: keep newest 5,
+  prune   <client>    Delete old backups from local + cloud (default: keep newest 1,
           --all           the fixed policy; skips -permanent). Flags: --keep N,
           <id>            --older-than Nd, --dry-run, --yes. Give a <backup-id> to
                           delete just that one (even if permanent).

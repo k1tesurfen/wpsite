@@ -655,11 +655,14 @@ client_docker_dir() { printf '%s/docker' "$(client_base "$1")"; }
 # unset; every cloud operation then no-ops with a quiet skip.
 config_cloud_base() { _mandos cloud base 2>/dev/null || true; }
 
-# Rolling retention is a FIXED team-wide policy: keep the newest 5 non-permanent
-# backups per client. Deliberately NOT configurable — everyone prunes to the same
-# depth on the shared cloud. Persist a backup (`--persist`) to exempt it. These stay
-# functions (arg-tolerant) so callers don't change.
-WPSITE_KEEP_BACKUPS=5
+# Rolling retention is a FIXED team-wide policy: keep the newest ONE non-permanent
+# backup per client — the one the replica is built and the upgrade rehearsed from. Our
+# own backups are not a history (the user's decision, Dec 2026: the snapshots were
+# never used; production's restore point is apply's WP Staging backup). Deliberately
+# NOT configurable — everyone prunes to the same depth on the shared cloud. Persist a
+# backup (`--persist`) to keep it on purpose. These stay functions (arg-tolerant) so
+# callers don't change.
+WPSITE_KEEP_BACKUPS=1
 config_keep_backups() { printf '%s' "$WPSITE_KEEP_BACKUPS"; }
 client_keep_backups() { printf '%s' "$WPSITE_KEEP_BACKUPS"; }
 
